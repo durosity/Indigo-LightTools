@@ -305,4 +305,128 @@
         <UiDisplayStateId>displayString</UiDisplayStateId>
         <SupportsOnState>true</SupportsOnState>
     </Device>
+    
+    <Device type="custom" id="AutoOffTimer">
+        <Name>Auto-Off Timer</Name>
+        <ConfigUI>
+            <Field id="instructionsLabel" type="label">
+                <Label>Watches a target dimmer or relay device. When the target turns ON, a countdown starts; when it reaches zero, this device turns the target back OFF automatically. Turning this device ON/OFF/Toggle also controls the target directly.</Label>
+            </Field>
+            
+            <Field id="separator1" type="separator"/>
+            
+            <Field id="targetDevice" type="menu">
+                <Label>Target Device:</Label>
+                <List class="self" method="getDeviceList"/>
+            </Field>
+            
+            <Field id="separator2" type="separator"/>
+            
+            <Field id="fixedDurationMinutes" type="textfield" defaultValue="60">
+                <Label>Duration (minutes):</Label>
+            </Field>
+            
+            <Field id="durationVariable" type="menu">
+                <Label>Duration Variable (optional):</Label>
+                <List class="self" method="getVariableList"/>
+            </Field>
+            
+            <Field id="durationVariableLabel" type="label">
+                <Label>If a Duration Variable is selected, its value (read as minutes) overrides the fixed Duration above, and is re-read fresh each time the timer starts.</Label>
+            </Field>
+            
+            <Field id="separator3" type="separator"/>
+            
+            <Field id="resumeFromLastStop" type="checkbox" defaultValue="false">
+                <Label>Resume from where it was last stopped</Label>
+            </Field>
+            
+            <Field id="resumeLabel" type="label">
+                <Label>If checked, turning the target back ON after an early manual OFF continues the countdown from where it left off, instead of starting a fresh full duration. A timer that reaches zero naturally always starts fresh next time, regardless of this setting.</Label>
+            </Field>
+            
+            <Field id="separator4" type="separator"/>
+            
+            <Field id="actionGroupLabel" type="label">
+                <Label>Optional: Select action groups to run when the timer starts or expires</Label>
+            </Field>
+            
+            <Field id="startedActionGroup" type="menu">
+                <Label>Timer Started Action Group:</Label>
+                <List class="self" method="getActionGroupList"/>
+            </Field>
+            
+            <Field id="expiredActionGroup" type="menu">
+                <Label>Timer Expired Action Group:</Label>
+                <List class="self" method="getActionGroupList"/>
+            </Field>
+            
+            <Field id="timerEndTimestamp" type="textfield" hidden="true" defaultValue="">
+                <Label>Timer End Timestamp (hidden)</Label>
+            </Field>
+            
+            <Field id="savedRemainingSeconds" type="textfield" hidden="true" defaultValue="0">
+                <Label>Saved Remaining Seconds (hidden)</Label>
+            </Field>
+        </ConfigUI>
+        <States>
+            <State id="onOffState">
+                <ValueType boolType="OnOff">Boolean</ValueType>
+                <TriggerLabel>Timer Running</TriggerLabel>
+                <ControlPageLabel>Timer Running</ControlPageLabel>
+            </State>
+            <State id="timeRemainingSeconds">
+                <ValueType>Number</ValueType>
+                <TriggerLabel>Time Remaining (seconds)</TriggerLabel>
+                <ControlPageLabel>Time Remaining (seconds)</ControlPageLabel>
+            </State>
+            <State id="timeRemainingMinutes">
+                <ValueType>Number</ValueType>
+                <TriggerLabel>Time Remaining (minutes)</TriggerLabel>
+                <ControlPageLabel>Time Remaining (minutes)</ControlPageLabel>
+            </State>
+            <State id="timeRemainingHours">
+                <ValueType>Number</ValueType>
+                <TriggerLabel>Time Remaining (hours)</TriggerLabel>
+                <ControlPageLabel>Time Remaining (hours)</ControlPageLabel>
+            </State>
+            <State id="timeRemainingDays">
+                <ValueType>Number</ValueType>
+                <TriggerLabel>Time Remaining (days)</TriggerLabel>
+                <ControlPageLabel>Time Remaining (days)</ControlPageLabel>
+            </State>
+            <State id="timeRemainingDisplay">
+                <ValueType>String</ValueType>
+                <TriggerLabel>Time Remaining</TriggerLabel>
+                <ControlPageLabel>Time Remaining</ControlPageLabel>
+            </State>
+            <State id="timeLeftDays">
+                <ValueType>Integer</ValueType>
+                <TriggerLabel>Time Left - Days</TriggerLabel>
+                <ControlPageLabel>Time Left - Days</ControlPageLabel>
+            </State>
+            <State id="timeLeftHours">
+                <ValueType>Integer</ValueType>
+                <TriggerLabel>Time Left - Hours</TriggerLabel>
+                <ControlPageLabel>Time Left - Hours</ControlPageLabel>
+            </State>
+            <State id="timeLeftMinutes">
+                <ValueType>Integer</ValueType>
+                <TriggerLabel>Time Left - Minutes</TriggerLabel>
+                <ControlPageLabel>Time Left - Minutes</ControlPageLabel>
+            </State>
+            <State id="timeLeftSeconds">
+                <ValueType>Integer</ValueType>
+                <TriggerLabel>Time Left - Seconds</TriggerLabel>
+                <ControlPageLabel>Time Left - Seconds</ControlPageLabel>
+            </State>
+            <State id="durationMinutes">
+                <ValueType>Number</ValueType>
+                <TriggerLabel>Duration (minutes)</TriggerLabel>
+                <ControlPageLabel>Duration (minutes)</ControlPageLabel>
+            </State>
+        </States>
+        <UiDisplayStateId>timeRemainingDisplay</UiDisplayStateId>
+        <SupportsOnState>true</SupportsOnState>
+    </Device>
 </Devices>

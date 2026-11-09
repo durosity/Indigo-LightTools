@@ -69,6 +69,7 @@ class Plugin(indigo.PluginBase):
         self.sunrise_stop_events = {}  # Threading events to signal stop for sunrise/sunset
         self.sunrise_pause_events = {}  # Threading events to signal pause for sunrise/sunset
         self.sunrise_lock = threading.Lock()  # Lock for sunrise operations
+        self.autoofftimer_last_target_state = {}  # Track last known on/off state of each timer's target device
     
     ########################################
     # Logging helpers — gated by self.log_level
@@ -144,6 +145,87 @@ class Plugin(indigo.PluginBase):
             items.append(("", "-- No compatible devices found --"))
         return sorted(items, key=lambda x: x[1])
     
+    def _start_autoofftimer(self, dev, force_fresh=False):
+        """(Re)start an Auto-Off Timer's countdown. With force_fresh=True, always starts
+        a full fresh duration and ignores any saved resume state - used when the target
+        is explicitly commanded on again (even if it was already on), as opposed to a
+        plain off->on transition, which honours the resumeFromLastStop setting."""
+        now = time.time()
+        
+        try:
+            fixed_minutes = float(dev.pluginProps.get("fixedDurationMinutes", "60") or "60")
+        except (ValueError, TypeError):
+            fixed_minutes = 60.0
+        
+        configured_minutes = fixed_minutes
+        duration_var_raw = dev.pluginProps.get("durationVariable")
+        if duration_var_raw:
+            try:
+                var = indigo.variables[int(duration_var_raw)]
+                configured_minutes = float(var.value)
+            except (ValueError, TypeError, KeyError):
+                self.log_warning(f"[AUTOOFF] '{dev.name}' duration variable has an invalid value, using fixed duration ({fixed_minutes}m)")
+                configured_minutes = fixed_minutes
+        
+        configured_seconds = max(0.0, configured_minutes * 60)
+        
+        saved_remaining = 0.0
+        if not force_fresh:
+            try:
+                saved_remaining = float(dev.pluginProps.get("savedRemainingSeconds", "0") or "0")
+            except (ValueError, TypeError):
+                saved_remaining = 0.0
+        
+        resume = dev.pluginProps.get("resumeFromLastStop", False)
+        if resume and saved_remaining > 1:
+            run_seconds = saved_remaining
+            self.log_info(f"[AUTOOFF] '{dev.name}' resuming with {self._format_duration(run_seconds)} remaining")
+        else:
+            run_seconds = configured_seconds
+            self.log_info(f"[AUTOOFF] '{dev.name}' starting a fresh {configured_minutes:.1f}-minute timer")
+        
+        props = dev.pluginProps
+        props["timerEndTimestamp"] = str(now + run_seconds)
+        props["savedRemainingSeconds"] = "0"
+        dev.replacePluginPropsOnServer(props)
+        
+        dev.updateStateOnServer("onOffState", True)
+        dev.updateStateOnServer("durationMinutes", round(configured_minutes, 2))
+        self._update_autoofftimer_remaining(dev, run_seconds)
+        
+        started_group = dev.pluginProps.get("startedActionGroup")
+        if started_group and started_group != "none":
+            self._execute_action_group(started_group)
+
+    def _update_autoofftimer_remaining(self, dev, remaining_seconds):
+        """Update all of an Auto-Off Timer's time-remaining states together.
+        timeRemaining(Minutes/Hours/Days) are each the straight whole-unit conversion,
+        not broken down into a combined clock - e.g. 90 minutes remaining is 1.5 hours.
+        timeLeft(Days/Hours/Minutes/Seconds) are the broken-down clock components instead -
+        e.g. 173822 seconds remaining is 2 days, 0 hours, 17 minutes, 2 seconds."""
+        remaining_seconds = max(0, int(round(remaining_seconds)))
+        dev.updateStateOnServer("timeRemainingSeconds", remaining_seconds)
+        dev.updateStateOnServer("timeRemainingMinutes", round(remaining_seconds / 60, 2))
+        dev.updateStateOnServer("timeRemainingHours", round(remaining_seconds / 3600, 2))
+        dev.updateStateOnServer("timeRemainingDays", round(remaining_seconds / 86400, 2))
+        dev.updateStateOnServer("timeRemainingDisplay", self._format_duration(remaining_seconds) if remaining_seconds > 0 else "inactive")
+        
+        left_days, rem = divmod(remaining_seconds, 86400)
+        left_hours, rem = divmod(rem, 3600)
+        left_minutes, left_seconds = divmod(rem, 60)
+        dev.updateStateOnServer("timeLeftDays", left_days)
+        dev.updateStateOnServer("timeLeftHours", left_hours)
+        dev.updateStateOnServer("timeLeftMinutes", left_minutes)
+        dev.updateStateOnServer("timeLeftSeconds", left_seconds)
+
+    def _format_duration(self, seconds):
+        """Format a seconds count as a human-readable countdown, e.g. '12m 34s' or '45s'"""
+        seconds = max(0, int(round(seconds)))
+        minutes, secs = divmod(seconds, 60)
+        if minutes > 0:
+            return f"{minutes}m {secs:02d}s"
+        return f"{secs}s"
+
     def _extract_var_id(self, var_id_str):
         """Helper to extract variable ID from Indigo.List or string"""
         if not var_id_str:
@@ -527,6 +609,33 @@ class Plugin(indigo.PluginBase):
             
         except Exception as e:
             self.logger.error(f"Error in sunrisePause: {e}")
+    
+    def resetAutoOffTimer(self, pluginAction):
+        """Action handler to restart an Auto-Off Timer with a full fresh duration,
+        regardless of current state. Intended to be wired from a native Indigo trigger
+        on the target device (e.g. "turns on") so the timer resets even when the target
+        is commanded on again while already on, which the plugin's own monitoring can't
+        reliably detect on its own without risking false resets from unrelated device chatter."""
+        try:
+            dev_id = int(pluginAction.props.get("targetDeviceId"))
+            dev = indigo.devices[dev_id]
+            
+            if dev.deviceTypeId != "AutoOffTimer":
+                self.logger.error(f"Device {dev.name} is not an Auto-Off Timer")
+                return
+            
+            target_id_raw = dev.pluginProps.get("targetDevice")
+            if target_id_raw:
+                try:
+                    indigo.device.turnOn(int(target_id_raw))
+                except Exception as e:
+                    self.logger.error(f"Error turning on target for Auto-Off Timer {dev.name}: {e}")
+            
+            self.log_info(f"[AUTOOFF] '{dev.name}' timer reset via Reset Timer action")
+            self._start_autoofftimer(dev, force_fresh=True)
+            
+        except Exception as e:
+            self.logger.error(f"Error in resetAutoOffTimer: {e}")
     
     ########################################
     # Scene Device Methods
@@ -2461,6 +2570,87 @@ class Plugin(indigo.PluginBase):
                         except Exception as e:
                             self.logger.error(f"Error monitoring Scene Monitor {dev.name}: {e}")
                 
+                # Handle Auto-Off Timer monitoring
+                for dev in indigo.devices.iter(filter="self"):
+                    if dev.deviceTypeId == "AutoOffTimer":
+                        try:
+                            target_id_raw = dev.pluginProps.get("targetDevice")
+                            if not target_id_raw:
+                                continue
+                            target_id = int(target_id_raw)
+                            
+                            try:
+                                target_dev = indigo.devices[target_id]
+                            except Exception:
+                                self.log_warning(f"[AUTOOFF] '{dev.name}' target device no longer exists")
+                                continue
+                            
+                            target_on = target_dev.onState
+                            now = time.time()
+                            cache_key = dev.id
+                            last_target_on = self.autoofftimer_last_target_state.get(cache_key)
+                            timer_running = dev.states.get("onOffState", False)
+                            end_ts_raw = dev.pluginProps.get("timerEndTimestamp", "")
+                            end_ts = float(end_ts_raw) if end_ts_raw else None
+                            
+                            # 1) If the countdown has reached zero, turn the target off ourselves
+                            if timer_running and end_ts is not None and now >= end_ts:
+                                self.log_info(f"[AUTOOFF] '{dev.name}' timer expired - turning OFF '{target_dev.name}'")
+                                indigo.device.turnOff(target_id)
+                                
+                                props = dev.pluginProps
+                                props["timerEndTimestamp"] = ""
+                                props["savedRemainingSeconds"] = "0"
+                                dev.replacePluginPropsOnServer(props)
+                                
+                                dev.updateStateOnServer("onOffState", False)
+                                self._update_autoofftimer_remaining(dev, 0)
+                                
+                                expired_group = dev.pluginProps.get("expiredActionGroup")
+                                if expired_group and expired_group != "none":
+                                    self._execute_action_group(expired_group)
+                                
+                                # We just turned the target off ourselves - record that now so the
+                                # transition check below doesn't mistake it for a manual stop
+                                self.autoofftimer_last_target_state[cache_key] = False
+                                continue
+                            
+                            # 2) Detect a change in the target's on/off state since last tick
+                            if last_target_on is not None and target_on != last_target_on:
+                                if target_on:
+                                    # Target just turned ON - (re)start the countdown
+                                    self._start_autoofftimer(dev)
+                                else:
+                                    # Target just turned OFF externally, before the countdown finished
+                                    remaining = 0.0
+                                    if timer_running and end_ts is not None:
+                                        remaining = max(0.0, end_ts - now)
+                                    
+                                    props = dev.pluginProps
+                                    if dev.pluginProps.get("resumeFromLastStop", False) and remaining > 1:
+                                        props["savedRemainingSeconds"] = str(remaining)
+                                        self.log_info(f"[AUTOOFF] '{dev.name}' stopped early - saved {self._format_duration(remaining)} to resume next time")
+                                    else:
+                                        props["savedRemainingSeconds"] = "0"
+                                    props["timerEndTimestamp"] = ""
+                                    dev.replacePluginPropsOnServer(props)
+                                    
+                                    dev.updateStateOnServer("onOffState", False)
+                                    self._update_autoofftimer_remaining(dev, 0)
+                            
+                            self.autoofftimer_last_target_state[cache_key] = target_on
+                            
+                            # 3) While running (and not something we just changed above this tick),
+                            # keep the live countdown display ticking down
+                            if dev.states.get("onOffState", False):
+                                end_ts_raw = dev.pluginProps.get("timerEndTimestamp", "")
+                                if end_ts_raw:
+                                    remaining = max(0.0, float(end_ts_raw) - now)
+                                    self._update_autoofftimer_remaining(dev, remaining)
+                        
+                        except Exception as e:
+                            self.logger.error(f"[AUTOOFF] Error monitoring '{dev.name}': {e}")
+                
                 self.sleep(1)
         except self.StopThread:
             pass
@@ -2473,6 +2663,15 @@ class Plugin(indigo.PluginBase):
     def shutdown(self):
         self.logger.info("Plugin stopped")
         
+    ########################################
+    # Explicitly tell Indigo which state to show in the device list's State column for
+    # Auto-Off Timer devices, rather than relying on it picking up <UiDisplayStateId> from
+    # Devices.xml on its own for a relay-type device (which defaults hard to onOffState).
+    def getDeviceDisplayStateId(self, dev):
+        if dev.deviceTypeId == "AutoOffTimer":
+            return "timeRemainingDisplay"
+        return super().getDeviceDisplayStateId(dev)
+    
     ########################################
     # deviceStartComm() is called on application launch for all of our plugin defined
     # devices, and it is called when a new device is created immediately after its
@@ -2500,6 +2699,55 @@ class Plugin(indigo.PluginBase):
                 del props["SupportsColor"]
 
             dev.replacePluginPropsOnServer(props)
+        
+        elif dev.deviceTypeId == 'AutoOffTimer':
+            try:
+                target_id_raw = dev.pluginProps.get("targetDevice")
+                is_running = False
+                remaining = 0.0
+                
+                if target_id_raw:
+                    target_id = int(target_id_raw)
+                    end_ts_raw = dev.pluginProps.get("timerEndTimestamp", "")
+                    
+                    if end_ts_raw:
+                        end_ts = float(end_ts_raw)
+                        now = time.time()
+                        if now < end_ts:
+                            # Still mid-countdown from before a restart - keep it going
+                            is_running = True
+                            remaining = end_ts - now
+                        else:
+                            # Plugin was down past the point this should have expired - catch up now
+                            try:
+                                indigo.device.turnOff(target_id)
+                            except Exception as e:
+                                self.logger.error(f"Error turning off target for Auto-Off Timer {dev.name}: {e}")
+                            catchup_props = dev.pluginProps
+                            catchup_props["timerEndTimestamp"] = ""
+                            catchup_props["savedRemainingSeconds"] = "0"
+                            dev.replacePluginPropsOnServer(catchup_props)
+                    
+                    try:
+                        target_dev = indigo.devices[target_id]
+                        self.autoofftimer_last_target_state[dev.id] = target_dev.onState
+                    except Exception:
+                        pass
+                
+                dev.updateStateOnServer("onOffState", is_running)
+                self._update_autoofftimer_remaining(dev, remaining)
+                if "durationMinutes" not in dev.states or dev.states.get("durationMinutes") is None:
+                    dev.updateStateOnServer("durationMinutes", 0)
+                
+                # Indigo only re-reads UiDisplayStateId from Devices.xml at specific moments
+                # (device creation, config dialog saves) - this forces it to recheck now, so
+                # the device's displayStateId/displayStateValUi actually switches to
+                # timeRemainingDisplay instead of defaulting to (and staying stuck on) onOffState.
+                dev.stateListOrDisplayStateIdChanged()
+                
+                self.log_info(f"Auto-Off Timer '{dev.name}' initialized ({'running' if is_running else 'idle'})")
+            except Exception as e:
+                self.logger.error(f"Error initializing Auto-Off Timer {dev.name}: {e}")
 
     ########################################
     def validateDeviceConfigUi(self, values_dict, type_id, dev_id):
@@ -2878,6 +3126,39 @@ class Plugin(indigo.PluginBase):
                     self.actionControlDevice(indigo.kDeviceAction.TurnOff, dev)
                 else:
                     self.actionControlDevice(indigo.kDeviceAction.TurnOn, dev)
+            
+            return
+        
+        # Handle Auto-Off Timer devices - forward the command to the target device and
+        # let the monitoring loop in runConcurrentThread pick up the resulting on/off
+        # change and start/stop the countdown accordingly (single source of truth).
+        if dev.deviceTypeId == "AutoOffTimer":
+            target_id_raw = dev.pluginProps.get("targetDevice")
+            if not target_id_raw:
+                self.log_warning(f"Auto-Off Timer '{dev.name}' has no target device configured")
+                return
+            
+            try:
+                target_id = int(target_id_raw)
+                target_dev = indigo.devices[target_id]
+            except Exception as e:
+                self.logger.error(f"Auto-Off Timer '{dev.name}': error finding target device: {e}")
+                return
+            
+            if action.deviceAction == indigo.kDeviceAction.TurnOn:
+                self.log_detailed(f"Auto-Off Timer '{dev.name}': turning ON '{target_dev.name}' (restarting timer fresh)")
+                indigo.device.turnOn(target_id)
+                self._start_autoofftimer(dev, force_fresh=True)
+            elif action.deviceAction == indigo.kDeviceAction.TurnOff:
+                self.log_detailed(f"Auto-Off Timer '{dev.name}': turning OFF '{target_dev.name}'")
+                indigo.device.turnOff(target_id)
+            elif action.deviceAction == indigo.kDeviceAction.Toggle:
+                if target_dev.onState:
+                    self.log_detailed(f"Auto-Off Timer '{dev.name}': toggling OFF '{target_dev.name}'")
+                    indigo.device.turnOff(target_id)
+                else:
+                    self.log_detailed(f"Auto-Off Timer '{dev.name}': toggling ON '{target_dev.name}'")
+                    indigo.device.turnOn(target_id)
             
             return
         
