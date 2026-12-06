@@ -13,6 +13,8 @@ import sys
 import time
 import threading
 import json
+import random
+import itertools
 
 # Note the "indigo" module is automatically imported and made available inside
 # our global name space by the host process.
@@ -59,7 +61,6 @@ class Plugin(indigo.PluginBase):
         self.scene_activation_timers = {}  # Track 15-second delay after scene activation
         self.relay2_pending_changes = {}  # Track pending relay changes for Relay2Dimmer/Fan devices
         self.relay2_lock = threading.Lock()  # Lock for relay2 operations
-        self.relay2_last_states = {}  # Track last known relay states for change detection
         self.multi_device_last_brightness = {}  # Track last brightness for multi-device virtual dimmers
         self.multi_device_controlled_states = {}  # Track last known states of controlled devices
         self.multi_device_cooldown = {}  # Track cooldown timers to prevent feedback loops
@@ -70,6 +71,110 @@ class Plugin(indigo.PluginBase):
         self.sunrise_pause_events = {}  # Threading events to signal pause for sunrise/sunset
         self.sunrise_lock = threading.Lock()  # Lock for sunrise operations
         self.autoofftimer_last_target_state = {}  # Track last known on/off state of each timer's target device
+        self.group_threads = {}  # Track active Virtual Group Pro sequence threads by device ID
+        self.group_stop_events = {}  # Threading events to cancel an in-progress group sequence
+        self.group_lock = threading.Lock()  # Lock for group sequence operations
+        self.motionext_last_state = {}  # Track last known on/off state of each Motion-Extend Timer's sensor
+        self.dimmerclamp_last_target = {}  # Track last known brightness of each Dimmer Clamp's target
+        self.brightnessfollow_last_source = {}  # Track last known brightness of each Brightness Follow's source
+        self.watchdog_last_problem = {}  # Track last known problem state of each Device Watchdog, for edge-triggered action groups
+        self.vacation_threads = {}  # Track active Vacation Simulator threads by device ID
+        self.vacation_stop_events = {}  # Threading events to cancel a running Vacation Simulator
+        self.vacation_lock = threading.Lock()  # Lock for vacation simulator operations
+        self.display_throttle_last_update = {}  # Last time (epoch seconds) each device's throttled countdown/progress display was actually written to the server
+        
+        # --- Idle-CPU rework: cached device IDs + deadline-based wake, instead of
+        # walking indigo.devices.iter() and sleeping a flat 1 second on every pass ---
+        self.device_ids_by_type = {}  # deviceTypeId -> set of our own device IDs, maintained in deviceStartComm/deviceStopComm/deviceDeleted
+        self.wake_event = threading.Event()  # Set to interrupt the main loop's wait immediately (new/sooner deadline, or a state change that needs handling now)
+        self.next_deadlines = {}  # Arbitrary key -> epoch time of the next thing that needs checking (timer expiry, cooldown end, scheduled housekeeping, etc.)
+    
+    ########################################
+    # State update helpers — batch multiple state changes into a single server call
+    # and skip any state whose value hasn't actually changed, so a per-second monitor
+    # tick doesn't flood Indigo (and anything watching it, like SQL Logger) with
+    # redundant writes.
+    ########################################
+    def _apply_states(self, dev, updates):
+        """Update several of a device's states at once, in a single updateStatesOnServer()
+        call, sending only the ones whose value actually differs from what's already
+        stored. updates is a plain dict of {state_id: new_value}."""
+        current = dev.states
+        changed = []
+        for key, value in updates.items():
+            if current.get(key) != value:
+                changed.append({"key": key, "value": value})
+        if changed:
+            dev.updateStatesOnServer(changed)
+    
+    def _apply_state(self, dev, key, value):
+        """Update a single device state, but only if the value actually changed."""
+        if dev.states.get(key) != value:
+            dev.updateStateOnServer(key, value)
+    
+    def _register_device(self, dev):
+        """Add a device to the cached per-type ID registry, so the main loop can look
+        its type up by a small in-memory set instead of walking indigo.devices.iter()
+        every pass. Called from deviceStartComm for every device at launch and creation.
+        Wakes the loop immediately in case it's mid-way through a long idle wait that
+        was computed before this device existed."""
+        self.device_ids_by_type.setdefault(dev.deviceTypeId, set()).add(dev.id)
+        self.wake_event.set()
+    
+    def _unregister_device(self, dev_id, device_type=None):
+        """Remove a device from the registry (and any per-device caches keyed by its ID)
+        when it's deleted or disabled. device_type is used to avoid a full scan of the
+        registry when known; otherwise all type buckets are checked."""
+        if device_type and device_type in self.device_ids_by_type:
+            self.device_ids_by_type[device_type].discard(dev_id)
+        else:
+            for ids in self.device_ids_by_type.values():
+                ids.discard(dev_id)
+        self.next_deadlines.pop(dev_id, None)
+    
+    def _iter_registered(self, device_type):
+        """Yield the live Device objects for a registered type, looking each up by ID
+        instead of walking indigo.devices.iter(). Silently drops (and forgets) any ID
+        that no longer resolves - deviceDeleted should normally catch this first, but
+        this is a safe fallback. Iterates over a snapshot copy since the set can be
+        mutated (another device of the same type unregistered) while we're mid-loop."""
+        ids = self.device_ids_by_type.get(device_type)
+        if not ids:
+            return
+        for dev_id in list(ids):
+            try:
+                yield indigo.devices[dev_id]
+            except Exception:
+                ids.discard(dev_id)
+    
+    def _schedule(self, key, when):
+        """Record that `key` next needs attention at epoch time `when`, and wake the
+        main loop immediately if that's sooner than whatever it's currently waiting
+        for. `key` is just a dict key the caller chooses (e.g. a device ID, or a
+        device ID plus a purpose suffix) - the deadline scheduler doesn't care what it
+        means, only when it's due."""
+        earliest_before = min(self.next_deadlines.values()) if self.next_deadlines else None
+        self.next_deadlines[key] = when
+        if earliest_before is None or when < earliest_before:
+            self.wake_event.set()
+    
+    def _clear_deadline(self, key):
+        """Remove a scheduled deadline once it's been handled (or no longer applies)."""
+        self.next_deadlines.pop(key, None)
+    
+    def _throttled_display_due(self, dev, force=False, interval=30):
+        """Gate for a per-tick countdown/progress display write: returns True (and
+        records the write time) if force=True - a real transition that must show
+        immediately - or at least `interval` seconds have passed since the last write
+        for this device. Returns False otherwise, meaning the caller should skip
+        writing this tick. Shared by every device with a ticking countdown/progress
+        state (Auto-Off/Motion-Extend Timer, Sunrise/Sunset Simulator)."""
+        if not force:
+            last = self.display_throttle_last_update.get(dev.id, 0)
+            if time.time() - last < interval:
+                return False
+        self.display_throttle_last_update[dev.id] = time.time()
+        return True
     
     ########################################
     # Logging helpers — gated by self.log_level
@@ -145,6 +250,14 @@ class Plugin(indigo.PluginBase):
             items.append(("", "-- No compatible devices found --"))
         return sorted(items, key=lambda x: x[1])
     
+    def getAnyDeviceList(self, filter="", valuesDict=None, typeId="", targetId=0):
+        """Get list of every device regardless of type - for pickers that need sensors,
+        thermostats etc. too, not just relays/dimmers."""
+        items = [(str(dev.id), dev.name) for dev in indigo.devices]
+        if not items:
+            items.append(("", "-- No devices found --"))
+        return sorted(items, key=lambda x: x[1])
+    
     def _start_autoofftimer(self, dev, force_fresh=False):
         """(Re)start an Auto-Off Timer's countdown. With force_fresh=True, always starts
         a full fresh duration and ignores any saved resume state - used when the target
@@ -189,42 +302,89 @@ class Plugin(indigo.PluginBase):
         props["savedRemainingSeconds"] = "0"
         dev.replacePluginPropsOnServer(props)
         
-        dev.updateStateOnServer("onOffState", True)
-        dev.updateStateOnServer("durationMinutes", round(configured_minutes, 2))
-        self._update_autoofftimer_remaining(dev, run_seconds)
+        self._apply_states(dev, {
+            "onOffState": True,
+            "durationMinutes": round(configured_minutes, 2),
+        })
+        self._update_autoofftimer_remaining(dev, run_seconds, force=True)
+        self._set_timer_icon(dev, True)
         
         started_group = dev.pluginProps.get("startedActionGroup")
         if started_group and started_group != "none":
             self._execute_action_group(started_group)
 
-    def _update_autoofftimer_remaining(self, dev, remaining_seconds):
+    def _set_timer_icon(self, dev, running):
+        """Set the TimerOn/TimerOff state image for an Auto-Off/Motion-Extend Timer."""
+        try:
+            dev.updateStateImageOnServer(indigo.kStateImageSel.TimerOn if running else indigo.kStateImageSel.TimerOff)
+        except Exception as e:
+            self.logger.error(f"'{dev.name}' error setting timer icon: {e}")
+    
+    def _update_autoofftimer_remaining(self, dev, remaining_seconds, force=False):
         """Update all of an Auto-Off Timer's time-remaining states together.
         timeRemaining(Minutes/Hours/Days) are each the straight whole-unit conversion,
         not broken down into a combined clock - e.g. 90 minutes remaining is 1.5 hours.
         timeLeft(Days/Hours/Minutes/Seconds) are the broken-down clock components instead -
-        e.g. 173822 seconds remaining is 2 days, 0 hours, 17 minutes, 2 seconds."""
+        e.g. 173822 seconds remaining is 2 days, 0 hours, 17 minutes, 2 seconds.
+        
+        The actual write to Indigo is throttled to at most once every 30 seconds while
+        running - the expiry check elsewhere (comparing against the stored end timestamp)
+        still runs every tick regardless, so the timer itself still turns off at exactly
+        the right second; this throttle only affects how often the countdown display
+        updates. The human-readable display shows whole minutes rather than ticking
+        seconds, since seconds-level text would look frozen/wrong between 30-second
+        writes. Pass force=True for a real transition (start/stop/expiry) that must be
+        reflected immediately regardless of the throttle."""
         remaining_seconds = max(0, int(round(remaining_seconds)))
-        dev.updateStateOnServer("timeRemainingSeconds", remaining_seconds)
-        dev.updateStateOnServer("timeRemainingMinutes", round(remaining_seconds / 60, 2))
-        dev.updateStateOnServer("timeRemainingHours", round(remaining_seconds / 3600, 2))
-        dev.updateStateOnServer("timeRemainingDays", round(remaining_seconds / 86400, 2))
-        dev.updateStateOnServer("timeRemainingDisplay", self._format_duration(remaining_seconds) if remaining_seconds > 0 else "inactive")
+        
+        if not self._throttled_display_due(dev, force):
+            return
+        
+        self._apply_states(dev, {
+            "timeRemainingSeconds": remaining_seconds,
+            "timeRemainingMinutes": round(remaining_seconds / 60, 2),
+            "timeRemainingHours": round(remaining_seconds / 3600, 2),
+            "timeRemainingDays": round(remaining_seconds / 86400, 2),
+            "timeRemainingDisplay": self._format_duration_minutes(remaining_seconds) if remaining_seconds > 0 else "inactive",
+        })
         
         left_days, rem = divmod(remaining_seconds, 86400)
         left_hours, rem = divmod(rem, 3600)
         left_minutes, left_seconds = divmod(rem, 60)
-        dev.updateStateOnServer("timeLeftDays", left_days)
-        dev.updateStateOnServer("timeLeftHours", left_hours)
-        dev.updateStateOnServer("timeLeftMinutes", left_minutes)
-        dev.updateStateOnServer("timeLeftSeconds", left_seconds)
+        self._apply_states(dev, {
+            "timeLeftDays": left_days,
+            "timeLeftHours": left_hours,
+            "timeLeftMinutes": left_minutes,
+            "timeLeftSeconds": left_seconds,
+        })
 
     def _format_duration(self, seconds):
-        """Format a seconds count as a human-readable countdown, e.g. '12m 34s' or '45s'"""
+        """Format a seconds count as a human-readable countdown, e.g. '12m 34s' or '45s'.
+        Used for log messages, where exact seconds are fine - not for device states,
+        which use _format_duration_minutes instead (see the throttling note above)."""
         seconds = max(0, int(round(seconds)))
         minutes, secs = divmod(seconds, 60)
         if minutes > 0:
             return f"{minutes}m {secs:02d}s"
         return f"{secs}s"
+    
+    def _format_duration_minutes(self, seconds):
+        """Format a seconds count as a human-readable countdown at whole-minute
+        granularity, e.g. '2d 3h 5m' or '45m' - used for the throttled timer display
+        state, where showing seconds would be misleading since it only updates every
+        30 seconds. Anything under a minute still shows as '1m' rather than '0m', so a
+        nearly-expired timer doesn't look like it's already finished."""
+        seconds = max(0, int(round(seconds)))
+        total_minutes = max(1, round(seconds / 60)) if seconds > 0 else 0
+        days, rem = divmod(total_minutes, 1440)
+        hours, minutes = divmod(rem, 60)
+        parts = []
+        if days:
+            parts.append(f"{days}d")
+        if days or hours:
+            parts.append(f"{hours}h")
+        parts.append(f"{minutes}m")
+        return " ".join(parts)
 
     def _extract_var_id(self, var_id_str):
         """Helper to extract variable ID from Indigo.List or string"""
@@ -595,7 +755,7 @@ class Plugin(indigo.PluginBase):
                     pause_event = self.sunrise_pause_events.get(dev_id)
                     if pause_event:
                         pause_event.set()
-                dev.updateStateOnServer("status", "Paused")
+                self._apply_state(dev, "status", "Paused")
             elif current_status == "Paused":
                 # Resume the simulation
                 self.log_info(f"Resuming Sunrise/Sunset Simulator '{dev.name}'")
@@ -603,7 +763,7 @@ class Plugin(indigo.PluginBase):
                     pause_event = self.sunrise_pause_events.get(dev_id)
                     if pause_event:
                         pause_event.clear()
-                dev.updateStateOnServer("status", "Running")
+                self._apply_state(dev, "status", "Running")
             else:
                 self.log_info(f"Sunrise/Sunset Simulator '{dev.name}' is not running, cannot pause")
             
@@ -636,6 +796,625 @@ class Plugin(indigo.PluginBase):
             
         except Exception as e:
             self.logger.error(f"Error in resetAutoOffTimer: {e}")
+    
+    def extendMotionTimer(self, pluginAction):
+        """Action handler to manually restart a Motion-Extend Timer with a full fresh
+        duration, as if motion had just been detected. Lets you wire in an occupancy
+        signal the device's own motion-sensor picker doesn't suit directly."""
+        try:
+            dev_id = int(pluginAction.props.get("targetDeviceId"))
+            dev = indigo.devices[dev_id]
+            
+            if dev.deviceTypeId != "MotionExtendTimer":
+                self.logger.error(f"Device {dev.name} is not a Motion-Extend Timer")
+                return
+            
+            target_id_raw = dev.pluginProps.get("targetDevice")
+            if target_id_raw:
+                try:
+                    target_dev = indigo.devices[int(target_id_raw)]
+                    if dev.pluginProps.get("turnOnWithMotion", True) and not target_dev.onState:
+                        indigo.device.turnOn(int(target_id_raw))
+                except Exception as e:
+                    self.logger.error(f"Error turning on target for Motion-Extend Timer {dev.name}: {e}")
+            
+            self._apply_state(dev, "lastMotionTime", time.strftime("%Y-%m-%d %H:%M:%S"))
+            self.log_info(f"[MOTIONEXT] '{dev.name}' timer extended via Extend Timer action")
+            self._start_autoofftimer(dev, force_fresh=True)
+            
+        except Exception as e:
+            self.logger.error(f"Error in extendMotionTimer: {e}")
+    
+    def _presetcycler_values(self, dev):
+        """Parse a Preset Cycler's comma-separated brightness list into a list of ints,
+        dropping anything that doesn't parse and clamping each to 0-100."""
+        raw = dev.pluginProps.get("presetsList", "") or ""
+        values = []
+        for part in raw.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            try:
+                values.append(max(0, min(100, int(float(part)))))
+            except (ValueError, TypeError):
+                continue
+        return values
+    
+    def _presetcycler_apply(self, dev, index):
+        """Apply the preset at the given index to a Preset Cycler's target, update its
+        states, and reset the interval timer (whether this step was manual or automatic -
+        either way the next automatic step should count from now)."""
+        values = self._presetcycler_values(dev)
+        if not values:
+            self.log_warning(f"[CYCLER] '{dev.name}' has no valid presets configured")
+            return
+        
+        index = max(0, min(len(values) - 1, index))
+        target_value = values[index]
+        target_id_raw = dev.pluginProps.get("targetDevice")
+        
+        if target_id_raw:
+            try:
+                target_id = int(target_id_raw)
+                if target_value <= 0:
+                    indigo.device.turnOff(target_id)
+                else:
+                    indigo.dimmer.setBrightness(target_id, value=target_value)
+            except Exception as e:
+                self.logger.error(f"[CYCLER] '{dev.name}' error setting target: {e}")
+        
+        try:
+            interval_minutes = float(dev.pluginProps.get("intervalMinutes", "30") or "30")
+        except (ValueError, TypeError):
+            interval_minutes = 30.0
+        
+        props = dev.pluginProps
+        props["nextStepTimestamp"] = str(time.time() + max(1.0, interval_minutes) * 60)
+        dev.replacePluginPropsOnServer(props)
+        
+        self._apply_states(dev, {
+            "currentPresetIndex": index,
+            "currentPresetValue": target_value,
+            "totalPresets": len(values),
+            "brightnessLevel": target_value,
+            "onOffState": target_value > 0,
+        })
+        
+        self.log_info(f"[CYCLER] '{dev.name}' stepped to preset {index + 1} of {len(values)} ({target_value}%)")
+        
+        step_group = dev.pluginProps.get("stepActionGroup")
+        if step_group and step_group != "none":
+            self._execute_action_group(step_group)
+    
+    def presetCyclerStep(self, pluginAction):
+        """Action handler: advance or retreat one preset (Next/Previous Preset)."""
+        try:
+            dev_id = int(pluginAction.props.get("targetDeviceId"))
+            dev = indigo.devices[dev_id]
+            if dev.deviceTypeId != "PresetCycler":
+                self.logger.error(f"Device {dev.name} is not a Preset Cycler")
+                return
+            
+            direction = int(pluginAction.props.get("direction", "1") or "1")
+            values = self._presetcycler_values(dev)
+            if not values:
+                self.log_warning(f"[CYCLER] '{dev.name}' has no valid presets configured")
+                return
+            
+            current_index = dev.states.get("currentPresetIndex", 0) or 0
+            new_index = current_index + direction
+            loop = dev.pluginProps.get("loopAtEnd", True)
+            
+            if loop:
+                new_index = new_index % len(values)
+            else:
+                new_index = max(0, min(len(values) - 1, new_index))
+            
+            self._presetcycler_apply(dev, new_index)
+        except Exception as e:
+            self.logger.error(f"Error in presetCyclerStep: {e}")
+    
+    def presetCyclerReset(self, pluginAction):
+        """Action handler: jump back to the first preset."""
+        try:
+            dev_id = int(pluginAction.props.get("targetDeviceId"))
+            dev = indigo.devices[dev_id]
+            if dev.deviceTypeId != "PresetCycler":
+                self.logger.error(f"Device {dev.name} is not a Preset Cycler")
+                return
+            self._presetcycler_apply(dev, 0)
+        except Exception as e:
+            self.logger.error(f"Error in presetCyclerReset: {e}")
+    
+    def _vacation_parse_hhmm(self, text, default_minutes):
+        """Parse an 'HH:MM' string into minutes-since-midnight, falling back to a
+        given default if it doesn't parse."""
+        try:
+            hh, mm = text.strip().split(":")
+            total = int(hh) * 60 + int(mm)
+            if 0 <= total < 1440:
+                return total
+        except Exception:
+            pass
+        return default_minutes
+    
+    def _vacation_seconds_until_window(self, start_minutes, end_minutes):
+        """Return (currently_in_window, seconds_until_next_window_start). Handles a
+        window that spans midnight (end_minutes < start_minutes)."""
+        now = time.localtime()
+        now_minutes = now.tm_hour * 60 + now.tm_min + now.tm_sec / 60
+        
+        if start_minutes <= end_minutes:
+            in_window = start_minutes <= now_minutes < end_minutes
+        else:
+            in_window = now_minutes >= start_minutes or now_minutes < end_minutes
+        
+        if in_window:
+            return True, 0
+        
+        if now_minutes < start_minutes:
+            wait_minutes = start_minutes - now_minutes
+        else:
+            wait_minutes = (1440 - now_minutes) + start_minutes
+        return False, wait_minutes * 60
+    
+    def _start_vacation_simulator(self, dev):
+        with self.vacation_lock:
+            existing = self.vacation_stop_events.get(dev.id)
+            if existing:
+                existing.set()
+            stop_event = threading.Event()
+            self.vacation_stop_events[dev.id] = stop_event
+            thread = threading.Thread(target=self._vacation_simulator_thread, args=(dev.id, stop_event), daemon=True)
+            self.vacation_threads[dev.id] = thread
+            thread.start()
+    
+    def _stop_vacation_simulator(self, dev_id):
+        with self.vacation_lock:
+            existing = self.vacation_stop_events.get(dev_id)
+            if existing:
+                existing.set()
+    
+    def _vacation_simulator_thread(self, dev_id, stop_event):
+        """Background loop: while active, pick a random few candidate devices, turn
+        them on for a random duration within the active window, then off again, with
+        a random gap before the next activation - deliberately irregular rather than
+        a fixed schedule. Always turns off whatever it turned on when stopped."""
+        active_device_ids = []
+        try:
+            dev = indigo.devices[dev_id]
+            self.log_info(f"[VACATION] '{dev.name}' simulator started")
+            
+            candidate_ids = self._vgp_coerce_list(dev.pluginProps.get('targetDevices', []))
+            if not candidate_ids:
+                self.log_warning(f"[VACATION] '{dev.name}' has no candidate devices configured")
+                return
+            
+            start_minutes = self._vacation_parse_hhmm(dev.pluginProps.get('windowStart', '18:00'), 18 * 60)
+            end_minutes = self._vacation_parse_hhmm(dev.pluginProps.get('windowEnd', '23:00'), 23 * 60)
+            
+            def cfg_int(key, default):
+                try:
+                    return max(0, int(float(dev.pluginProps.get(key, str(default)) or default)))
+                except (ValueError, TypeError):
+                    return default
+            
+            while not stop_event.is_set():
+                in_window, wait_seconds = self._vacation_seconds_until_window(start_minutes, end_minutes)
+                
+                if not in_window:
+                    resume_at = time.strftime("%H:%M", time.localtime(time.time() + wait_seconds))
+                    self._apply_state(dev, "nextActivationTime", f"Window opens ~{resume_at}")
+                    self._interruptible_sleep(wait_seconds, stop_event)
+                    continue
+                
+                if stop_event.is_set():
+                    break
+                
+                min_devices = cfg_int('minDevicesOn', 1)
+                max_devices = cfg_int('maxDevicesOn', 2)
+                if max_devices < min_devices:
+                    min_devices, max_devices = max_devices, min_devices
+                count = random.randint(max(1, min_devices), max(1, max_devices, min_devices))
+                count = min(count, len(candidate_ids))
+                
+                chosen_ids = random.sample(candidate_ids, count)
+                chosen_names = []
+                active_device_ids = []
+                for chosen_id in chosen_ids:
+                    try:
+                        chosen_dev = indigo.devices[chosen_id]
+                        indigo.device.turnOn(chosen_id)
+                        chosen_names.append(chosen_dev.name)
+                        active_device_ids.append(chosen_id)
+                    except Exception as e:
+                        self.logger.error(f"[VACATION] '{dev.name}' error turning on device {chosen_id}: {e}")
+                
+                activity_msg = f"Activated: {', '.join(chosen_names)}" if chosen_names else "Activation (no devices available)"
+                self.log_info(f"[VACATION] '{dev.name}' {activity_msg}")
+                self._apply_state(dev, "lastActivityLog", f"{time.strftime('%H:%M')} - {activity_msg}")
+                
+                start_group = dev.pluginProps.get("cycleStartActionGroup")
+                if start_group and start_group != "none":
+                    self._execute_action_group(start_group)
+                
+                min_on = cfg_int('minOnMinutes', 20)
+                max_on = cfg_int('maxOnMinutes', 90)
+                if max_on < min_on:
+                    min_on, max_on = max_on, min_on
+                on_seconds = random.uniform(max(1, min_on), max(1, max_on, min_on)) * 60
+                
+                self._apply_state(dev, "nextActivationTime", f"Active until ~{time.strftime('%H:%M', time.localtime(time.time() + on_seconds))}")
+                self._interruptible_sleep(on_seconds, stop_event)
+                
+                for active_id in active_device_ids:
+                    try:
+                        indigo.device.turnOff(active_id)
+                    except Exception as e:
+                        self.logger.error(f"[VACATION] '{dev.name}' error turning off device {active_id}: {e}")
+                active_device_ids = []
+                
+                end_group = dev.pluginProps.get("cycleEndActionGroup")
+                if end_group and end_group != "none":
+                    self._execute_action_group(end_group)
+                
+                if stop_event.is_set():
+                    break
+                
+                min_gap = cfg_int('minGapMinutes', 15)
+                max_gap = cfg_int('maxGapMinutes', 60)
+                if max_gap < min_gap:
+                    min_gap, max_gap = max_gap, min_gap
+                gap_seconds = random.uniform(max(1, min_gap), max(1, max_gap, min_gap)) * 60
+                
+                self._apply_state(dev, "nextActivationTime", f"Next activation ~{time.strftime('%H:%M', time.localtime(time.time() + gap_seconds))}")
+                self._interruptible_sleep(gap_seconds, stop_event)
+            
+            self.log_info(f"[VACATION] '{dev.name}' simulator stopped")
+        
+        except Exception as e:
+            self.logger.error(f"[VACATION] Error in simulator thread for device {dev_id}: {e}")
+        finally:
+            for active_id in active_device_ids:
+                try:
+                    indigo.device.turnOff(active_id)
+                except Exception:
+                    pass
+            try:
+                dev = indigo.devices[dev_id]
+                self._apply_states(dev, {
+                    "onOffState": False,
+                    "nextActivationTime": "Idle",
+                })
+            except Exception:
+                pass
+            with self.vacation_lock:
+                if dev_id in self.vacation_threads:
+                    del self.vacation_threads[dev_id]
+                if dev_id in self.vacation_stop_events:
+                    del self.vacation_stop_events[dev_id]
+    
+    def _dimmerclamp_bounds(self, dev):
+        """Parse a Dimmer Clamp's configured min/max, falling back to the full range
+        and self-correcting if they're reversed."""
+        try:
+            min_b = int(float(dev.pluginProps.get("minBrightness", "0") or "0"))
+        except (ValueError, TypeError):
+            min_b = 0
+        try:
+            max_b = int(float(dev.pluginProps.get("maxBrightness", "100") or "100"))
+        except (ValueError, TypeError):
+            max_b = 100
+        min_b = max(0, min(100, min_b))
+        max_b = max(0, min(100, max_b))
+        if min_b > max_b:
+            min_b, max_b = max_b, min_b
+        return min_b, max_b
+    
+    ########################################
+    # Virtual Group Pro Methods
+    ########################################
+    
+    def _vgp_coerce_list(self, raw_list):
+        """Normalize a device-list ConfigUI value (Indigo.List, single value, or plain
+        list) down to a plain list of int device IDs, preserving order."""
+        if not raw_list:
+            return []
+        if hasattr(raw_list, '__iter__') and not isinstance(raw_list, str):
+            raw_list = list(raw_list)
+        elif not isinstance(raw_list, list):
+            raw_list = [raw_list]
+        ids = []
+        for item in raw_list:
+            if isinstance(item, list):
+                item = item[0] if item else None
+            if item is None or item == "":
+                continue
+            try:
+                ids.append(int(item))
+            except (ValueError, TypeError):
+                continue
+        return ids
+    
+    def _vgp_capture_preset(self, member_ids):
+        """Capture the live current state (brightness for dimmers, on/off for relays)
+        of each given device ID, as an ordered dict ready to store as a preset."""
+        captured = {}
+        for dev_id in member_ids:
+            try:
+                member = indigo.devices[dev_id]
+            except Exception:
+                self.logger.error(f"[VGP] Capture skipped missing device {dev_id}")
+                continue
+            if isinstance(member, indigo.DimmerDevice):
+                captured[str(dev_id)] = {"kind": "dimmer", "value": member.brightness}
+            elif isinstance(member, indigo.RelayDevice):
+                captured[str(dev_id)] = {"kind": "relay", "value": bool(member.onState)}
+            else:
+                self.logger.warning(f"[VGP] '{member.name}' is neither a dimmer nor a relay - skipped")
+        return captured
+    
+    def _vgp_preset_field(self, preset_key):
+        return {"on": "presetOnJson", "presetB": "presetBJson", "presetC": "presetCJson"}.get(preset_key, "presetOnJson")
+    
+    def _vgp_preset_display_name(self, dev, preset_key):
+        if preset_key == "on":
+            return "On"
+        if preset_key == "presetB":
+            return dev.pluginProps.get("presetBName", "Preset B") or "Preset B"
+        if preset_key == "presetC":
+            return dev.pluginProps.get("presetCName", "Preset C") or "Preset C"
+        return preset_key
+    
+    def captureGroupPresetOn(self, valuesDict, typeId="", devId=0):
+        """Button callback: capture current member states as the On preset"""
+        member_ids = self._vgp_coerce_list(valuesDict.get('memberDevices', []))
+        captured = self._vgp_capture_preset(member_ids)
+        valuesDict['presetOnJson'] = json.dumps(captured)
+        self.log_detailed(f"[VGP] Captured On preset for {len(captured)} device(s)")
+        return valuesDict
+    
+    def captureGroupPresetB(self, valuesDict, typeId="", devId=0):
+        """Button callback: capture current member states as Preset B"""
+        member_ids = self._vgp_coerce_list(valuesDict.get('memberDevices', []))
+        captured = self._vgp_capture_preset(member_ids)
+        valuesDict['presetBJson'] = json.dumps(captured)
+        self.log_detailed(f"[VGP] Captured Preset B for {len(captured)} device(s)")
+        return valuesDict
+    
+    def captureGroupPresetC(self, valuesDict, typeId="", devId=0):
+        """Button callback: capture current member states as Preset C"""
+        member_ids = self._vgp_coerce_list(valuesDict.get('memberDevices', []))
+        captured = self._vgp_capture_preset(member_ids)
+        valuesDict['presetCJson'] = json.dumps(captured)
+        self.log_detailed(f"[VGP] Captured Preset C for {len(captured)} device(s)")
+        return valuesDict
+    
+    def captureGroupPresetAction(self, pluginAction):
+        """Standalone action: capture the chosen preset for a Virtual Group Pro device,
+        for use from triggers/scripts rather than only the config dialog button."""
+        try:
+            dev_id = int(pluginAction.props.get("targetDeviceId"))
+            dev = indigo.devices[dev_id]
+            if dev.deviceTypeId != "VirtualGroupPro":
+                self.logger.error(f"Device {dev.name} is not a Virtual Group Pro device")
+                return
+            
+            preset_key = pluginAction.props.get("presetKey", "on")
+            member_ids = self._vgp_coerce_list(dev.pluginProps.get('memberDevices', []))
+            captured = self._vgp_capture_preset(member_ids)
+            
+            props = dev.pluginProps
+            props[self._vgp_preset_field(preset_key)] = json.dumps(captured)
+            dev.replacePluginPropsOnServer(props)
+            
+            self.log_info(f"[VGP] '{dev.name}' captured {self._vgp_preset_display_name(dev, preset_key)} preset for {len(captured)} device(s)")
+        except Exception as e:
+            self.logger.error(f"Error in captureGroupPresetAction: {e}")
+    
+    def applyGroupPreset(self, pluginAction):
+        """Standalone action: replay a named preset (B or C) across the group, using the
+        same stagger/jitter/fade settings as turning the group on."""
+        try:
+            dev_id = int(pluginAction.props.get("targetDeviceId"))
+            dev = indigo.devices[dev_id]
+            if dev.deviceTypeId != "VirtualGroupPro":
+                self.logger.error(f"Device {dev.name} is not a Virtual Group Pro device")
+                return
+            
+            preset_key = pluginAction.props.get("presetKey", "presetB")
+            self._start_group_sequence(dev, turning_on=True, preset_key=preset_key)
+        except Exception as e:
+            self.logger.error(f"Error in applyGroupPreset: {e}")
+    
+    def _interruptible_sleep(self, total_seconds, stop_event):
+        """Sleep in small increments so a cancelled background sequence stops promptly
+        instead of riding out a long delay it no longer needs. Shared by every
+        thread-based device in this plugin."""
+        remaining = max(0.0, total_seconds)
+        while remaining > 0:
+            if stop_event.is_set():
+                return
+            step = min(0.2, remaining)
+            time.sleep(step)
+            remaining -= step
+    
+    def _start_group_sequence(self, dev, turning_on, preset_key):
+        """Cancel any sequence already running for this device and start a new one."""
+        with self.group_lock:
+            existing_stop_event = self.group_stop_events.get(dev.id)
+            if existing_stop_event:
+                existing_stop_event.set()
+            
+            stop_event = threading.Event()
+            self.group_stop_events[dev.id] = stop_event
+            thread = threading.Thread(
+                target=self._group_sequence_thread,
+                args=(dev.id, turning_on, preset_key, stop_event),
+                daemon=True
+            )
+            self.group_threads[dev.id] = thread
+            thread.start()
+    
+    def _group_sequence_thread(self, dev_id, turning_on, preset_key, stop_event):
+        """Background thread that walks the group's members in order, applying each
+        one's target state with an optional delay, random jitter, and dimmer fade-in -
+        cancellable at any point via stop_event rather than blocking the action call."""
+        try:
+            dev = indigo.devices[dev_id]
+            member_ids = self._vgp_coerce_list(dev.pluginProps.get('memberDevices', []))
+            order_override = self._vgp_coerce_list(
+                [d.strip() for d in dev.pluginProps.get('sequenceOrderOverride', '').split(',') if d.strip()]
+            )
+            
+            if turning_on:
+                preset_field = self._vgp_preset_field(preset_key)
+                try:
+                    preset_data = json.loads(dev.pluginProps.get(preset_field, "{}") or "{}")
+                except (ValueError, TypeError):
+                    preset_data = {}
+                if not preset_data:
+                    self.log_warning(f"[VGP] '{dev.name}' has no captured {self._vgp_preset_display_name(dev, preset_key)} preset - nothing to apply")
+                    return
+                base_order = [int(k) for k in preset_data.keys()]
+            else:
+                preset_data = {}
+                base_order = member_ids
+            
+            if order_override:
+                ordered_ids = [d for d in order_override if d in base_order] + [d for d in base_order if d not in order_override]
+            else:
+                ordered_ids = base_order
+            
+            if not turning_on and dev.pluginProps.get('reverseOffOrder', False):
+                ordered_ids = list(reversed(ordered_ids))
+            
+            if not ordered_ids:
+                self.log_warning(f"[VGP] '{dev.name}' has no members to sequence")
+                return
+            
+            try:
+                stagger = float(dev.pluginProps.get('staggerOnSeconds', '0') or '0') if turning_on else (
+                    float(dev.pluginProps.get('staggerOffSeconds', '0') or '0') if dev.pluginProps.get('staggerOffEnabled', False) else 0.0
+                )
+            except (ValueError, TypeError):
+                stagger = 0.0
+            try:
+                jitter_max = float(dev.pluginProps.get('jitterMaxSeconds', '0') or '0')
+            except (ValueError, TypeError):
+                jitter_max = 0.0
+            fade_enabled = turning_on and dev.pluginProps.get('fadeInEnabled', False)
+            try:
+                fade_seconds = max(0.1, float(dev.pluginProps.get('fadeInSeconds', '2') or '2'))
+            except (ValueError, TypeError):
+                fade_seconds = 2.0
+            
+            direction_label = self._vgp_preset_display_name(dev, preset_key) if turning_on else "Off"
+            self.log_info(f"[VGP] '{dev.name}' starting sequence ({direction_label}) across {len(ordered_ids)} device(s)")
+            
+            self._apply_states(dev, {
+                "sequenceRunning": True,
+                "sequenceDirection": f"Applying {direction_label}" if turning_on else "Turning Off",
+                "sequenceProgress": f"0 of {len(ordered_ids)}",
+                "sequenceProgressPercent": 0,
+            })
+            
+            started_group = dev.pluginProps.get("sequenceStartedActionGroup")
+            if started_group and started_group != "none":
+                self._execute_action_group(started_group)
+            
+            cancelled = False
+            total = len(ordered_ids)
+            for index, member_id in enumerate(ordered_ids):
+                if stop_event.is_set():
+                    cancelled = True
+                    break
+                
+                if index > 0 and (stagger > 0 or jitter_max > 0):
+                    delay = stagger + (random.uniform(0, jitter_max) if jitter_max > 0 else 0)
+                    self._interruptible_sleep(delay, stop_event)
+                    if stop_event.is_set():
+                        cancelled = True
+                        break
+                
+                try:
+                    member = indigo.devices[member_id]
+                except Exception:
+                    self.logger.error(f"[VGP] '{dev.name}' member {member_id} no longer exists - skipped")
+                    continue
+                
+                try:
+                    if turning_on:
+                        entry = preset_data.get(str(member_id))
+                        if entry is None:
+                            continue
+                        if entry.get("kind") == "dimmer":
+                            target = int(entry.get("value", 0))
+                            if fade_enabled:
+                                self._vgp_fade_dimmer(member_id, target, fade_seconds, stop_event)
+                            elif target <= 0:
+                                indigo.device.turnOff(member_id)
+                            else:
+                                indigo.dimmer.setBrightness(member_id, value=target)
+                        else:
+                            if entry.get("value"):
+                                indigo.device.turnOn(member_id)
+                            else:
+                                indigo.device.turnOff(member_id)
+                    else:
+                        indigo.device.turnOff(member_id)
+                except Exception as e:
+                    self.logger.error(f"[VGP] '{dev.name}' error applying state to '{member.name}': {e}")
+                
+                self._apply_states(dev, {
+                    "sequenceProgress": f"{index + 1} of {total}",
+                    "sequenceProgressPercent": round((index + 1) / total * 100),
+                })
+            
+            if cancelled:
+                self.log_info(f"[VGP] '{dev.name}' sequence cancelled")
+            else:
+                self.log_info(f"[VGP] '{dev.name}' sequence complete")
+                self._apply_state(dev, "activePreset", direction_label)
+                complete_group = dev.pluginProps.get("sequenceCompleteActionGroup")
+                if complete_group and complete_group != "none":
+                    self._execute_action_group(complete_group)
+            
+            self._apply_states(dev, {
+                "sequenceRunning": False,
+                "sequenceDirection": "Idle",
+            })
+        
+        except Exception as e:
+            self.logger.error(f"[VGP] Error in sequence thread for device {dev_id}: {e}")
+        finally:
+            with self.group_lock:
+                if self.group_stop_events.get(dev_id) is stop_event:
+                    del self.group_stop_events[dev_id]
+                if dev_id in self.group_threads:
+                    del self.group_threads[dev_id]
+    
+    def _vgp_fade_dimmer(self, device_id, target_brightness, fade_seconds, stop_event):
+        """Ramp a dimmer from its current brightness to target_brightness over
+        fade_seconds, in small steps, bailing out early if stop_event is set."""
+        try:
+            current = indigo.devices[device_id].brightness
+        except Exception:
+            current = 0
+        target_brightness = max(0, min(100, target_brightness))
+        steps = max(1, int(fade_seconds / 0.2))
+        for step in range(1, steps + 1):
+            if stop_event.is_set():
+                return
+            value = int(round(current + (target_brightness - current) * (step / steps)))
+            try:
+                if value <= 0:
+                    indigo.device.turnOff(device_id)
+                else:
+                    indigo.dimmer.setBrightness(device_id, value=value)
+            except Exception:
+                pass
+            time.sleep(fade_seconds / steps)
     
     ########################################
     # Scene Device Methods
@@ -1181,7 +1960,8 @@ class Plugin(indigo.PluginBase):
                         var = indigo.variables[int(var_id_str)]
                         current_value = str(var.value)
                         saved_value = str(saved_state['value'])
-                        self.log_debug(f"Checking variable '{var.name}': saved='{saved_value}', current='{current_value}'")
+                        if self.log_level >= LOG_DEBUG:
+                            self.log_debug(f"Checking variable '{var.name}': saved='{saved_value}', current='{current_value}'")
                         if saved_value != current_value:
                             return False
                     except:
@@ -1398,8 +2178,10 @@ class Plugin(indigo.PluginBase):
                 mode = "Sunset"
             else:
                 self.log_warning(f"[SUNRISE] '{dev.name}': Starting and target brightness are the same, nothing to do")
-                dev.updateStateOnServer("status", "Idle")
-                dev.updateStateOnServer("onOffState", False)
+                self._apply_states(dev, {
+                    "status": "Idle",
+                    "onOffState": False,
+                })
                 return
             
             self.log_info(f"[SUNRISE] Mode: {mode}, {start_brightness}% → {target_brightness}% over {duration}s using {curve_type} curve")
@@ -1472,8 +2254,10 @@ class Plugin(indigo.PluginBase):
             
             if not device_states:
                 self.log_warning(f"[SUNRISE] No devices to control for '{dev.name}'")
-                dev.updateStateOnServer("status", "Idle")
-                dev.updateStateOnServer("onOffState", False)
+                self._apply_states(dev, {
+                    "status": "Idle",
+                    "onOffState": False,
+                })
                 return
             
             # Execute start action group
@@ -1502,6 +2286,7 @@ class Plugin(indigo.PluginBase):
             
             stop_event = self.sunrise_stop_events.get(dev_id)
             pause_event = self.sunrise_pause_events.get(dev_id)
+            last_remaining = duration  # Exact, locally-tracked remaining time; see note below
             
             while True:
                 # Check for stop signal
@@ -1512,15 +2297,18 @@ class Plugin(indigo.PluginBase):
                 # Check for pause signal
                 if pause_event and pause_event.is_set():
                     if dev.states['status'] != "Paused":
-                        dev.updateStateOnServer("status", "Paused")
+                        self._apply_state(dev, "status", "Paused")
                         self.log_detailed(f"[SUNRISE] Paused '{dev.name}'")
                     time.sleep(0.5)
                     continue
                 elif dev.states['status'] == "Paused":
-                    dev.updateStateOnServer("status", "Running")
+                    self._apply_state(dev, "status", "Running")
                     self.log_detailed(f"[SUNRISE] Resumed '{dev.name}'")
-                    # Adjust start time to account for pause
-                    elapsed_before_pause = time.time() - start_time - dev.states['durationRemaining']
+                    # Adjust start time to account for pause - uses last_remaining (this
+                    # thread's own up-to-the-second tracking) rather than reading back
+                    # durationRemaining from the server, since that display is now
+                    # throttled and could be stale by up to 30 seconds otherwise.
+                    elapsed_before_pause = duration - last_remaining
                     start_time = time.time() - elapsed_before_pause
                 
                 # Calculate progress
@@ -1532,22 +2320,28 @@ class Plugin(indigo.PluginBase):
                     start_brightness, target_brightness, progress, curve_type
                 )
                 
-                # Update device states
+                # Update device states - remaining/percentage are tracked exactly every
+                # tick (last_remaining) regardless of how often they're actually written
+                # to Indigo, so timing-sensitive logic (like the pause/resume math above,
+                # or the completion check below) always has an accurate value to use.
                 remaining = max(0, duration - int(elapsed))
                 percentage_complete = int(progress * 100)
+                last_remaining = remaining
                 
-                # Format display string based on status
-                if remaining > 0:
-                    minutes = remaining // 60
-                    seconds = remaining % 60
-                    display_string = f"{minutes}:{seconds:02d}"
-                else:
-                    display_string = "Idle"
+                # currentBrightness is the real, functional output driving the light, so
+                # it's written every tick (change-detection in _apply_states still skips
+                # it when the rounded value hasn't moved); the progress/countdown display
+                # is cosmetic and is throttled to at most once every 30 seconds, shown at
+                # minute-level granularity rather than ticking seconds.
+                self._apply_state(dev, "currentBrightness", current_brightness)
                 
-                dev.updateStateOnServer("currentBrightness", current_brightness)
-                dev.updateStateOnServer("durationRemaining", remaining)
-                dev.updateStateOnServer("percentageComplete", percentage_complete)
-                dev.updateStateOnServer("displayString", display_string)
+                if self._throttled_display_due(dev, force=False):
+                    display_string = self._format_duration_minutes(remaining) if remaining > 0 else "Idle"
+                    self._apply_states(dev, {
+                        "durationRemaining": remaining,
+                        "percentageComplete": percentage_complete,
+                        "displayString": display_string,
+                    })
                 
                 # Check for manual intervention on devices we're actively controlling. If the
                 # actual brightness no longer matches what we last commanded (beyond a small
@@ -1585,11 +2379,13 @@ class Plugin(indigo.PluginBase):
                         self.log_detailed(f"[SUNRISE] Executing stop action group")
                         self._execute_action_group(stop_action_group)
                     
-                    dev.updateStateOnServer("status", "Idle")
-                    dev.updateStateOnServer("onOffState", False)
-                    dev.updateStateOnServer("durationRemaining", 0)
-                    dev.updateStateOnServer("percentageComplete", 0)
-                    dev.updateStateOnServer("displayString", "Idle")
+                    self._apply_states(dev, {
+                        "status": "Idle",
+                        "onOffState": False,
+                        "durationRemaining": 0,
+                        "percentageComplete": 0,
+                        "displayString": "Idle",
+                    })
                     break
                 
                 # Monitor inactive devices for manual pre-activation adjustments - this lets
@@ -1645,10 +2441,12 @@ class Plugin(indigo.PluginBase):
                 # Check if complete
                 if progress >= 1.0:
                     self.log_info(f"[SUNRISE] Complete for '{dev.name}'")
-                    dev.updateStateOnServer("status", "Complete")
-                    dev.updateStateOnServer("percentageComplete", 100)
-                    dev.updateStateOnServer("durationRemaining", 0)
-                    dev.updateStateOnServer("displayString", "Complete")
+                    self._apply_states(dev, {
+                        "status": "Complete",
+                        "percentageComplete": 100,
+                        "durationRemaining": 0,
+                        "displayString": "Complete",
+                    })
                     
                     # Execute complete action group
                     complete_action_group = dev.pluginProps.get('completeActionGroup')
@@ -1663,10 +2461,12 @@ class Plugin(indigo.PluginBase):
                         time.sleep(1)
                     
                     # Turn OFF and reset to Idle (whether stopped or not)
-                    dev.updateStateOnServer("status", "Idle")
-                    dev.updateStateOnServer("percentageComplete", 0)
-                    dev.updateStateOnServer("onOffState", False)
-                    dev.updateStateOnServer("displayString", "Idle")
+                    self._apply_states(dev, {
+                        "status": "Idle",
+                        "percentageComplete": 0,
+                        "onOffState": False,
+                        "displayString": "Idle",
+                    })
                     
                     break
                 
@@ -1726,7 +2526,7 @@ class Plugin(indigo.PluginBase):
                 self.last_device_brightness[dev.id] = brightness
                 
                 # Update device state
-                dev.updateStateOnServer("brightnessLevel", brightness)
+                self._apply_state(dev, "brightnessLevel", brightness)
             except Exception as e:
                 self.logger.error(f"Error in deviceStartComm: {e}")
                 import traceback
@@ -1737,7 +2537,7 @@ class Plugin(indigo.PluginBase):
             # Check if devices match the saved scene and set initial state
             try:
                 matches = self._check_scene_match(dev)
-                dev.updateStateOnServer("onOffState", matches)
+                self._apply_state(dev, "onOffState", matches)
                 self.log_info(f"Scene '{dev.name}' initialized: {'ON' if matches else 'OFF'}")
             except Exception as e:
                 self.logger.error(f"Error initializing scene {dev.name}: {e}")
@@ -1756,8 +2556,10 @@ class Plugin(indigo.PluginBase):
                 relay1_on, relay2_on = self._get_relay_states(relay1_id, relay2_id)
                 level = self._relay_states_to_level(relay1_on, relay2_on)
                 
-                dev.updateStateOnServer("brightnessLevel", level)
-                dev.updateStateOnServer("onOffState", level > 0)
+                self._apply_states(dev, {
+                    "brightnessLevel": level,
+                    "onOffState": level > 0,
+                })
                 
                 self.log_info(f"Relay2Dimmer '{dev.name}' initialized at {level}%")
             except Exception as e:
@@ -1793,7 +2595,7 @@ class Plugin(indigo.PluginBase):
                 # Scene Monitor shows OFF when at least one scene is ON
                 # Scene Monitor shows ON when NO scenes are ON
                 initial_state = not any_scene_on
-                dev.updateStateOnServer("onOffState", initial_state)
+                self._apply_state(dev, "onOffState", initial_state)
                 self.log_info(f"Scene Monitor '{dev.name}' initialized: {'ON (no scenes active)' if initial_state else 'OFF (scene active)'}")
             except Exception as e:
                 self.logger.error(f"Error initializing Scene Monitor {dev.name}: {e}")
@@ -1802,13 +2604,15 @@ class Plugin(indigo.PluginBase):
         elif dev.deviceTypeId == "SunriseSimulator":
             try:
                 # Initialize all states
-                dev.updateStateOnServer("onOffState", False)
-                dev.updateStateOnServer("status", "Idle")
-                dev.updateStateOnServer("duration", int(dev.pluginProps.get("duration", "300")))
-                dev.updateStateOnServer("durationRemaining", 0)
-                dev.updateStateOnServer("currentBrightness", 0)
-                dev.updateStateOnServer("percentageComplete", 0)
-                dev.updateStateOnServer("displayString", "Idle")
+                self._apply_states(dev, {
+                    "onOffState": False,
+                    "status": "Idle",
+                    "duration": int(dev.pluginProps.get("duration", "300")),
+                    "durationRemaining": 0,
+                    "currentBrightness": 0,
+                    "percentageComplete": 0,
+                    "displayString": "Idle",
+                })
                 self.log_info(f"Sunrise/Sunset Simulator '{dev.name}' initialized")
             except Exception as e:
                 self.logger.error(f"Error initializing Sunrise/Sunset Simulator {dev.name}: {e}")
@@ -1860,8 +2664,8 @@ class Plugin(indigo.PluginBase):
                 self.log_debug(f"Relay '{new_dev.name}' state changed to {'ON' if new_dev.onState else 'OFF'}")
                 
                 # Check if this relay is part of any Relay2 devices
-                for dev in indigo.devices.iter(filter="self"):
-                    if dev.deviceTypeId in ["Relay2Dimmer", "Relay2Fan"]:
+                for dev in itertools.chain(self._iter_registered("Relay2Dimmer"), self._iter_registered("Relay2Fan")):
+                    if True:  # kept to avoid re-indenting the block below; dev is already type-filtered by _iter_registered
                         relay1_id = dev.pluginProps.get("relay1Device")
                         relay2_id = dev.pluginProps.get("relay2Device")
                         
@@ -1873,15 +2677,19 @@ class Plugin(indigo.PluginBase):
                                 
                                 if dev.deviceTypeId == "Relay2Dimmer":
                                     self.log_debug(f"Relay change detected, updating Relay2Dimmer '{dev.name}' to {level}%")
-                                    dev.updateStateOnServer("brightnessLevel", level)
-                                    dev.updateStateOnServer("onOffState", level > 0)
+                                    self._apply_states(dev, {
+                                        "brightnessLevel": level,
+                                        "onOffState": level > 0,
+                                    })
                                 else:  # Relay2Fan
                                     speed_index = level // 33 if level > 0 else 0
                                     speed_names = ['off', 'low', 'medium', 'high']
                                     self.log_debug(f"Relay change detected, updating Relay2Fan '{dev.name}' to {speed_names[speed_index]}")
-                                    dev.updateStateOnServer("speedIndex", speed_index)
-                                    dev.updateStateOnServer("speedLevel", level)
-                                    dev.updateStateOnServer("onOffState", level > 0)
+                                    self._apply_states(dev, {
+                                        "speedIndex": speed_index,
+                                        "speedLevel": level,
+                                        "onOffState": level > 0,
+                                    })
                             except Exception as e:
                                 self.logger.error(f"Error updating Relay2 device {dev.name}: {e}")
     
@@ -1933,8 +2741,10 @@ class Plugin(indigo.PluginBase):
                 self.log_detailed(f"Relay2Dimmer '{dev.name}': setting to {rounded_level}%")
                 
                 # Update device state immediately so UI shows the change
-                dev.updateStateOnServer("brightnessLevel", rounded_level)
-                dev.updateStateOnServer("onOffState", rounded_level > 0)
+                self._apply_states(dev, {
+                    "brightnessLevel": rounded_level,
+                    "onOffState": rounded_level > 0,
+                })
                 
                 # Schedule relay changes in a thread with 1 second delay
                 def apply_with_delay():
@@ -1990,7 +2800,7 @@ class Plugin(indigo.PluginBase):
             var_value = self._brightness_to_variable(level, scale_min, scale_max, is_float_scale)
             
             indigo.variable.updateValue(var_id, var_value)
-            dev.updateStateOnServer("brightnessLevel", level)
+            self._apply_state(dev, "brightnessLevel", level)
             self.last_device_brightness[dev.id] = level
             
             # Update cached value to prevent immediate re-trigger
@@ -2161,10 +2971,12 @@ class Plugin(indigo.PluginBase):
                 speed_names = ['off', 'low', 'medium', 'high']
                 self.log_detailed(f"Relay2Fan '{dev.name}': setting to {speed_names[target_speed_index]}")
                 
-                dev.updateStateOnServer("speedIndex", target_speed_index)
-                dev.updateStateOnServer("speedIndex.ui", speed_names[target_speed_index])
-                dev.updateStateOnServer("speedLevel", level)
-                dev.updateStateOnServer("onOffState", target_speed_index > 0)
+                self._apply_states(dev, {
+                    "speedIndex": target_speed_index,
+                    "speedIndex.ui": speed_names[target_speed_index],
+                    "speedLevel": level,
+                    "onOffState": target_speed_index > 0,
+                })
                 
                 relay1_on, relay2_on = self._level_to_relay_states(level)
                 
@@ -2183,7 +2995,7 @@ class Plugin(indigo.PluginBase):
         try:
             while True:
                 # Handle variable-linked dimmers
-                for dev in indigo.devices.iter(filter="self"):
+                for dev in itertools.chain(self._iter_registered("myDimmerType"), self._iter_registered("SceneDevice")):
                     if dev.deviceTypeId == "myDimmerType":
                         var_id = self._extract_var_id(dev.pluginProps.get("variableId", ""))
                         if not var_id:
@@ -2221,12 +3033,12 @@ class Plugin(indigo.PluginBase):
                                     self.log_warning(f"Variable value '{current_value}' out of range for {dev.name}, correcting to {corrected_value}")
                                     indigo.variable.updateValue(var_id, corrected_value)
                                     self.last_variable_values[cache_key] = corrected_value
-                                    dev.updateStateOnServer("brightnessLevel", brightness)
+                                    self._apply_state(dev, "brightnessLevel", brightness)
                                     self.last_device_brightness[dev.id] = brightness
                                 else:
                                     # Valid value, update device
                                     self.last_variable_values[cache_key] = current_value
-                                    dev.updateStateOnServer("brightnessLevel", brightness)
+                                    self._apply_state(dev, "brightnessLevel", brightness)
                                     self.last_device_brightness[dev.id] = brightness
                         except Exception as e:
                             self.logger.error(f"Error checking variable: {e}")
@@ -2258,7 +3070,7 @@ class Plugin(indigo.PluginBase):
                                     
                                     # Check if devices match the scene
                                     if self._check_scene_match(dev):
-                                        dev.updateStateOnServer("onOffState", True)
+                                        self._apply_state(dev, "onOffState", True)
                                 # If timer still active, skip normal monitoring
                                 continue
                             
@@ -2267,52 +3079,19 @@ class Plugin(indigo.PluginBase):
                             
                             # Update device state if it changed
                             if matches != dev.onState:
-                                dev.updateStateOnServer("onOffState", matches)
+                                self._apply_state(dev, "onOffState", matches)
                         
                         except Exception as e:
                             self.logger.error(f"Error monitoring scene {dev.name}: {e}")
                 
-                # Handle Relay2Dimmer and Relay2Fan monitoring
-                for dev in indigo.devices.iter(filter="self"):
-                    if dev.deviceTypeId in ["Relay2Dimmer", "Relay2Fan"]:
-                        try:
-                            relay1_id = dev.pluginProps.get("relay1Device")
-                            relay2_id = dev.pluginProps.get("relay2Device")
-                            
-                            if not relay1_id or not relay2_id:
-                                continue
-                            
-                            # Get current relay states
-                            relay1_on, relay2_on = self._get_relay_states(relay1_id, relay2_id)
-                            
-                            # Check if states changed from last check
-                            cache_key = f"{dev.id}_relay_states"
-                            last_states = self.relay2_last_states.get(cache_key)
-                            current_states = (relay1_on, relay2_on)
-                            
-                            if last_states != current_states:
-                                # States changed - update device
-                                self.relay2_last_states[cache_key] = current_states
-                                level = self._relay_states_to_level(relay1_on, relay2_on)
-                                
-                                if dev.deviceTypeId == "Relay2Dimmer":
-                                    self.log_debug(f"Relay change detected, updating Relay2Dimmer '{dev.name}' to {level}%")
-                                    dev.updateStateOnServer("brightnessLevel", level)
-                                    dev.updateStateOnServer("onOffState", level > 0)
-                                else:  # Relay2Fan
-                                    speed_index = level // 33 if level > 0 else 0
-                                    speed_names = ['off', 'low', 'medium', 'high']
-                                    self.log_debug(f"Relay change detected, updating Relay2Fan '{dev.name}' to {speed_names[speed_index]}")
-                                    dev.updateStateOnServer("speedIndex", speed_index)
-                                    dev.updateStateOnServer("speedLevel", level)
-                                    dev.updateStateOnServer("onOffState", level > 0)
-                        
-                        except Exception as e:
-                            self.logger.error(f"Error monitoring Relay2 device {dev.name}: {e}")
+                # Relay2Dimmer/Relay2Fan need no per-tick poll here at all - deviceUpdated
+                # already reacts immediately whenever either underlying relay changes
+                # (see the RelayDevice handling near the top of deviceUpdated), so this
+                # used to be a fully redundant second path doing the exact same work.
                 
                 # Handle MultiDeviceVirtualDimmer monitoring
-                for dev in indigo.devices.iter(filter="self"):
-                    if dev.deviceTypeId == "MultiDeviceVirtualDimmer":
+                for dev in self._iter_registered("MultiDeviceVirtualDimmer"):
+                    if True:
                         try:
                             # Extended Debug: dump VirtualDimmer state at start of tick
                             if self.log_level >= LOG_EXTENDED:
@@ -2353,8 +3132,9 @@ class Plugin(indigo.PluginBase):
                             cooldown_time = self.multi_device_cooldown.get(dev.id)
                             if cooldown_time and time.time() < cooldown_time:
                                 # Still in cooldown, skip monitoring
-                                remaining = cooldown_time - time.time()
-                                self.log_debug(f"[MVDD-MONITOR] '{dev.name}' in cooldown ({remaining:.1f}s remaining)")
+                                if self.log_level >= LOG_DEBUG:
+                                    remaining = cooldown_time - time.time()
+                                    self.log_debug(f"[MVDD-MONITOR] '{dev.name}' in cooldown ({remaining:.1f}s remaining)")
                                 continue
                             elif cooldown_time:
                                 # Cooldown just expired. Devices (especially Z-Wave/relay hardware)
@@ -2432,8 +3212,10 @@ class Plugin(indigo.PluginBase):
                                                 self.log_debug(f"[MVDD-MONITOR] Cooldown set until {time.strftime('%H:%M:%S', time.localtime(cooldown_time))}")
                                                 
                                                 # Update virtual dimmer
-                                                dev.updateStateOnServer("brightnessLevel", current_brightness)
-                                                dev.updateStateOnServer("onOffState", current_brightness > 0)
+                                                self._apply_states(dev, {
+                                                    "brightnessLevel": current_brightness,
+                                                    "onOffState": current_brightness > 0,
+                                                })
                                                 self.multi_device_last_brightness[dev.id] = current_brightness
                                                 
                                                 # Sync all controlled devices
@@ -2474,8 +3256,10 @@ class Plugin(indigo.PluginBase):
                                                 self.log_debug(f"[MVDD-MONITOR] Cooldown set until {time.strftime('%H:%M:%S', time.localtime(cooldown_time))}")
                                                 
                                                 # Update virtual dimmer
-                                                dev.updateStateOnServer("brightnessLevel", target_brightness)
-                                                dev.updateStateOnServer("onOffState", target_brightness > 0)
+                                                self._apply_states(dev, {
+                                                    "brightnessLevel": target_brightness,
+                                                    "onOffState": target_brightness > 0,
+                                                })
                                                 self.multi_device_last_brightness[dev.id] = target_brightness
                                                 
                                                 # Sync all controlled devices
@@ -2497,8 +3281,8 @@ class Plugin(indigo.PluginBase):
                             self.logger.error(f"[MVDD-MONITOR] Error monitoring MultiDeviceVirtualDimmer {dev.name}: {e}")
                 
                 # Handle Scene Monitor monitoring
-                for dev in indigo.devices.iter(filter="self"):
-                    if dev.deviceTypeId == "SceneMonitor":
+                for dev in self._iter_registered("SceneMonitor"):
+                    if True:
                         try:
                             monitored_scenes = dev.pluginProps.get("monitoredScenes", [])
                             if not monitored_scenes:
@@ -2536,7 +3320,7 @@ class Plugin(indigo.PluginBase):
                                     elif time.time() >= bounce_timer:
                                         # Bounce delay expired, turn ON
                                         self.log_debug(f"Scene Monitor '{dev.name}': Turning ON (no scenes active)")
-                                        dev.updateStateOnServer("onOffState", True)
+                                        self._apply_state(dev, "onOffState", True)
                                         
                                         # Execute ON action group
                                         on_action_group = dev.pluginProps.get('onActionGroup')
@@ -2551,7 +3335,7 @@ class Plugin(indigo.PluginBase):
                                     # Want to turn OFF (scene is now active)
                                     # No delay needed for turning OFF (immediate response)
                                     self.log_debug(f"Scene Monitor '{dev.name}': Turning OFF (scene active)")
-                                    dev.updateStateOnServer("onOffState", False)
+                                    self._apply_state(dev, "onOffState", False)
                                     
                                     # Execute OFF action group
                                     off_action_group = dev.pluginProps.get('offActionGroup')
@@ -2571,8 +3355,8 @@ class Plugin(indigo.PluginBase):
                             self.logger.error(f"Error monitoring Scene Monitor {dev.name}: {e}")
                 
                 # Handle Auto-Off Timer monitoring
-                for dev in indigo.devices.iter(filter="self"):
-                    if dev.deviceTypeId == "AutoOffTimer":
+                for dev in self._iter_registered("AutoOffTimer"):
+                    if True:
                         try:
                             target_id_raw = dev.pluginProps.get("targetDevice")
                             if not target_id_raw:
@@ -2603,8 +3387,9 @@ class Plugin(indigo.PluginBase):
                                 props["savedRemainingSeconds"] = "0"
                                 dev.replacePluginPropsOnServer(props)
                                 
-                                dev.updateStateOnServer("onOffState", False)
-                                self._update_autoofftimer_remaining(dev, 0)
+                                self._apply_state(dev, "onOffState", False)
+                                self._update_autoofftimer_remaining(dev, 0, force=True)
+                                self._set_timer_icon(dev, False)
                                 
                                 expired_group = dev.pluginProps.get("expiredActionGroup")
                                 if expired_group and expired_group != "none":
@@ -2635,8 +3420,9 @@ class Plugin(indigo.PluginBase):
                                     props["timerEndTimestamp"] = ""
                                     dev.replacePluginPropsOnServer(props)
                                     
-                                    dev.updateStateOnServer("onOffState", False)
-                                    self._update_autoofftimer_remaining(dev, 0)
+                                    self._apply_state(dev, "onOffState", False)
+                                    self._update_autoofftimer_remaining(dev, 0, force=True)
+                                    self._set_timer_icon(dev, False)
                             
                             self.autoofftimer_last_target_state[cache_key] = target_on
                             
@@ -2651,7 +3437,365 @@ class Plugin(indigo.PluginBase):
                         except Exception as e:
                             self.logger.error(f"[AUTOOFF] Error monitoring '{dev.name}': {e}")
                 
-                self.sleep(1)
+                # Handle Motion-Extend Timer monitoring
+                for dev in self._iter_registered("MotionExtendTimer"):
+                    if True:
+                        try:
+                            motion_id_raw = dev.pluginProps.get("motionSensor")
+                            target_id_raw = dev.pluginProps.get("targetDevice")
+                            if not motion_id_raw or not target_id_raw:
+                                continue
+                            motion_id = int(motion_id_raw)
+                            target_id = int(target_id_raw)
+                            
+                            try:
+                                motion_dev = indigo.devices[motion_id]
+                            except Exception:
+                                self.log_warning(f"[MOTIONEXT] '{dev.name}' motion sensor no longer exists")
+                                continue
+                            
+                            motion_on = bool(motion_dev.onState) if hasattr(motion_dev, 'onState') else False
+                            now = time.time()
+                            cache_key = dev.id
+                            last_motion_on = self.motionext_last_state.get(cache_key)
+                            timer_running = dev.states.get("onOffState", False)
+                            end_ts_raw = dev.pluginProps.get("timerEndTimestamp", "")
+                            end_ts = float(end_ts_raw) if end_ts_raw else None
+                            
+                            # 1) Expiry - same pattern as Auto-Off Timer
+                            if timer_running and end_ts is not None and now >= end_ts:
+                                self.log_info(f"[MOTIONEXT] '{dev.name}' timer expired - turning OFF target")
+                                try:
+                                    indigo.device.turnOff(target_id)
+                                except Exception as e:
+                                    self.logger.error(f"[MOTIONEXT] Error turning off target for '{dev.name}': {e}")
+                                
+                                props = dev.pluginProps
+                                props["timerEndTimestamp"] = ""
+                                dev.replacePluginPropsOnServer(props)
+                                
+                                self._apply_state(dev, "onOffState", False)
+                                self._update_autoofftimer_remaining(dev, 0, force=True)
+                                self._set_timer_icon(dev, False)
+                                
+                                expired_group = dev.pluginProps.get("expiredActionGroup")
+                                if expired_group and expired_group != "none":
+                                    self._execute_action_group(expired_group)
+                                
+                                timer_running = False
+                            
+                            # 2) Motion detected (rising edge) - (re)start the timer fresh
+                            if last_motion_on is not None and motion_on and not last_motion_on:
+                                self._apply_state(dev, "lastMotionTime", time.strftime("%Y-%m-%d %H:%M:%S"))
+                                turn_on_with_motion = dev.pluginProps.get("turnOnWithMotion", True)
+                                
+                                try:
+                                    target_dev = indigo.devices[target_id]
+                                except Exception:
+                                    target_dev = None
+                                
+                                if target_dev is not None and (turn_on_with_motion or target_dev.onState):
+                                    if turn_on_with_motion and not target_dev.onState:
+                                        indigo.device.turnOn(target_id)
+                                    self.log_info(f"[MOTIONEXT] '{dev.name}' motion detected - (re)starting timer")
+                                    self._start_autoofftimer(dev, force_fresh=True)
+                            
+                            self.motionext_last_state[cache_key] = motion_on
+                            
+                            # 3) Keep the live countdown ticking while running
+                            if dev.states.get("onOffState", False):
+                                end_ts_raw = dev.pluginProps.get("timerEndTimestamp", "")
+                                if end_ts_raw:
+                                    remaining = max(0.0, float(end_ts_raw) - now)
+                                    self._update_autoofftimer_remaining(dev, remaining)
+                        
+                        except Exception as e:
+                            self.logger.error(f"[MOTIONEXT] Error monitoring '{dev.name}': {e}")
+                
+                # Handle Dimmer Min/Max Clamp monitoring - catches changes made directly
+                # to the real target (wall switch, HomeKit, another automation) and pulls
+                # it back within range, then mirrors the result onto this device.
+                for dev in self._iter_registered("DimmerClamp"):
+                    if True:
+                        try:
+                            target_id_raw = dev.pluginProps.get("targetDevice")
+                            if not target_id_raw:
+                                continue
+                            target_id = int(target_id_raw)
+                            
+                            try:
+                                target_dev = indigo.devices[target_id]
+                            except Exception:
+                                self.log_warning(f"[CLAMP] '{dev.name}' target device no longer exists")
+                                continue
+                            
+                            current_brightness = target_dev.brightness if hasattr(target_dev, 'brightness') else (100 if target_dev.onState else 0)
+                            last_known = self.dimmerclamp_last_target.get(dev.id)
+                            
+                            if current_brightness != last_known:
+                                min_b, max_b = self._dimmerclamp_bounds(dev)
+                                if current_brightness > 0 and (current_brightness < min_b or current_brightness > max_b):
+                                    corrected = max(min_b, min(max_b, current_brightness))
+                                    self.log_info(f"[CLAMP] '{dev.name}' target drifted to {current_brightness}% outside {min_b}-{max_b}% - correcting to {corrected}%")
+                                    try:
+                                        indigo.dimmer.setBrightness(target_id, value=corrected)
+                                        current_brightness = corrected
+                                    except Exception as e:
+                                        self.logger.error(f"[CLAMP] '{dev.name}' error correcting target: {e}")
+                                
+                                self._apply_states(dev, {
+                                    "brightnessLevel": current_brightness,
+                                    "onOffState": current_brightness > 0,
+                                })
+                                self.dimmerclamp_last_target[dev.id] = current_brightness
+                        
+                        except Exception as e:
+                            self.logger.error(f"[CLAMP] Error monitoring '{dev.name}': {e}")
+                
+                # Handle Brightness Follow monitoring
+                for dev in self._iter_registered("BrightnessFollow"):
+                    if True:
+                        try:
+                            source_id_raw = dev.pluginProps.get("sourceDevice")
+                            target_id_raw = dev.pluginProps.get("targetDevice")
+                            if not source_id_raw or not target_id_raw:
+                                continue
+                            source_id = int(source_id_raw)
+                            target_id = int(target_id_raw)
+                            
+                            try:
+                                source_dev = indigo.devices[source_id]
+                            except Exception:
+                                self.log_warning(f"[FOLLOW] '{dev.name}' source device no longer exists")
+                                continue
+                            
+                            source_brightness = source_dev.brightness if hasattr(source_dev, 'brightness') else (100 if source_dev.onState else 0)
+                            last_known = self.brightnessfollow_last_source.get(dev.id)
+                            
+                            if source_brightness != last_known:
+                                try:
+                                    ratio = float(dev.pluginProps.get('followRatioPercent', '100') or '100')
+                                except (ValueError, TypeError):
+                                    ratio = 100.0
+                                invert = dev.pluginProps.get('invertFollow', False)
+                                
+                                effective_source = (100 - source_brightness) if invert else source_brightness
+                                target_brightness = max(0, min(100, int(round(effective_source * ratio / 100))))
+                                
+                                try:
+                                    if target_brightness <= 0:
+                                        indigo.device.turnOff(target_id)
+                                    else:
+                                        indigo.dimmer.setBrightness(target_id, value=target_brightness)
+                                    self.log_detailed(f"[FOLLOW] '{dev.name}' source {source_brightness}% -> target {target_brightness}%")
+                                except Exception as e:
+                                    self.logger.error(f"[FOLLOW] '{dev.name}' error setting target: {e}")
+                                
+                                self._apply_states(dev, {
+                                    "brightnessLevel": target_brightness,
+                                    "onOffState": target_brightness > 0,
+                                })
+                                self.brightnessfollow_last_source[dev.id] = source_brightness
+                        
+                        except Exception as e:
+                            self.logger.error(f"[FOLLOW] Error monitoring '{dev.name}': {e}")
+                
+                # Handle Preset Cycler interval advancing
+                for dev in self._iter_registered("PresetCycler"):
+                    if True:
+                        try:
+                            if not dev.onState or dev.pluginProps.get("cycleMode", "manual") != "interval":
+                                continue
+                            
+                            next_ts_raw = dev.pluginProps.get("nextStepTimestamp", "")
+                            if not next_ts_raw:
+                                continue
+                            
+                            if time.time() >= float(next_ts_raw):
+                                values = self._presetcycler_values(dev)
+                                if not values:
+                                    continue
+                                current_index = dev.states.get("currentPresetIndex", 0) or 0
+                                new_index = current_index + 1
+                                if dev.pluginProps.get("loopAtEnd", True):
+                                    new_index = new_index % len(values)
+                                else:
+                                    if new_index >= len(values):
+                                        continue  # at the end, not looping - stay put
+                                self._presetcycler_apply(dev, new_index)
+                        
+                        except Exception as e:
+                            self.logger.error(f"[CYCLER] Error monitoring '{dev.name}': {e}")
+                
+                # Handle Device Watchdog monitoring
+                for dev in self._iter_registered("DeviceWatchdog"):
+                    if True:
+                        try:
+                            housekeeping_key = f"watchdog_{dev.id}"
+                            if time.time() < self.next_deadlines.get(housekeeping_key, 0):
+                                continue
+                            self._schedule(housekeeping_key, time.time() + 45)
+                            
+                            watched_ids = self._vgp_coerce_list(dev.pluginProps.get('monitoredDevices', []))
+                            if not watched_ids:
+                                continue
+                            
+                            try:
+                                stale_minutes = float(dev.pluginProps.get('staleMinutes', '60') or '60')
+                            except (ValueError, TypeError):
+                                stale_minutes = 60.0
+                            
+                            now = time.time()
+                            stale_names = []
+                            missing = 0
+                            
+                            for watched_id in watched_ids:
+                                try:
+                                    watched = indigo.devices[watched_id]
+                                except Exception:
+                                    missing += 1
+                                    continue
+                                
+                                last_comm = getattr(watched, 'lastSuccessfulComm', None)
+                                if last_comm is None:
+                                    continue  # Device type doesn't report comm times - nothing to check
+                                
+                                try:
+                                    last_comm_epoch = time.mktime(last_comm.timetuple())
+                                except Exception:
+                                    continue
+                                
+                                age_minutes = (now - last_comm_epoch) / 60
+                                if age_minutes >= stale_minutes:
+                                    stale_names.append(watched.name)
+                            
+                            has_problem = bool(stale_names) or missing > 0
+                            was_problem = self.watchdog_last_problem.get(dev.id)
+                            
+                            self._apply_states(dev, {
+                                "onOffState": has_problem,
+                                "staleDeviceCount": len(stale_names),
+                                "staleDeviceNames": ", ".join(stale_names),
+                                "missingDeviceCount": missing,
+                            })
+                            
+                            if was_problem is not None and has_problem != was_problem:
+                                if has_problem:
+                                    self.log_warning(f"[WATCHDOG] '{dev.name}' problem detected: {', '.join(stale_names) if stale_names else f'{missing} missing device(s)'}")
+                                    alert_group = dev.pluginProps.get("alertActionGroup")
+                                    if alert_group and alert_group != "none":
+                                        self._execute_action_group(alert_group)
+                                else:
+                                    self.log_info(f"[WATCHDOG] '{dev.name}' all clear")
+                                    cleared_group = dev.pluginProps.get("clearedActionGroup")
+                                    if cleared_group and cleared_group != "none":
+                                        self._execute_action_group(cleared_group)
+                            
+                            self.watchdog_last_problem[dev.id] = has_problem
+                        
+                        except Exception as e:
+                            self.logger.error(f"[WATCHDOG] Error monitoring '{dev.name}': {e}")
+                
+                # Handle Virtual Group Pro aggregate state - skipped while a sequence is
+                # actively running so mid-sequence partial states don't cause flapping.
+                for dev in self._iter_registered("VirtualGroupPro"):
+                    if True:
+                        try:
+                            if dev.states.get("sequenceRunning", False):
+                                continue
+                            
+                            housekeeping_key = f"vgp_{dev.id}"
+                            if time.time() < self.next_deadlines.get(housekeeping_key, 0):
+                                continue
+                            self._schedule(housekeeping_key, time.time() + 45)
+                            
+                            member_ids = self._vgp_coerce_list(dev.pluginProps.get('memberDevices', []))
+                            if not member_ids:
+                                continue
+                            
+                            try:
+                                preset_data = json.loads(dev.pluginProps.get('presetOnJson', '{}') or '{}')
+                            except (ValueError, TypeError):
+                                preset_data = {}
+                            
+                            group_on_logic = dev.pluginProps.get('groupOnLogic', 'allOn')
+                            dimmer_on_logic = dev.pluginProps.get('dimmerOnLogic', 'savedValue')
+                            relay_on_logic = dev.pluginProps.get('relayOnLogic', 'savedValue')
+                            
+                            any_on = False
+                            any_off = False
+                            missing = 0
+                            
+                            for member_id in member_ids:
+                                try:
+                                    member = indigo.devices[member_id]
+                                except Exception:
+                                    missing += 1
+                                    continue
+                                
+                                entry = preset_data.get(str(member_id))
+                                
+                                if isinstance(member, indigo.DimmerDevice):
+                                    if dimmer_on_logic == 'anyBrightness':
+                                        is_on = member.brightness > 0
+                                    else:
+                                        target = entry.get('value', 1) if entry else 1
+                                        is_on = member.brightness >= target and member.brightness > 0
+                                elif isinstance(member, indigo.RelayDevice):
+                                    if relay_on_logic == 'on':
+                                        is_on = member.onState
+                                    else:
+                                        target = entry.get('value', True) if entry else True
+                                        is_on = member.onState == target
+                                else:
+                                    continue
+                                
+                                if is_on:
+                                    any_on = True
+                                else:
+                                    any_off = True
+                            
+                            if group_on_logic == 'anyOn':
+                                group_is_on = any_on
+                            else:
+                                group_is_on = any_on and not any_off
+                            
+                            if dev.onState != group_is_on:
+                                self._apply_state(dev, "onOffState", group_is_on)
+                            
+                            if dev.states.get("missingDeviceCount") != missing:
+                                self._apply_state(dev, "missingDeviceCount", missing)
+                        
+                        except Exception as e:
+                            self.logger.error(f"[VGP] Error monitoring '{dev.name}': {e}")
+                
+                # Decide how long we can safely sleep before the next pass. Several
+                # device types still rely on being re-checked every second to detect
+                # an external change (a target turning on/off, a controlled dimmer
+                # drifting, a scene's member devices changing) rather than being wired
+                # into deviceUpdated - so their existing 1-second cadence is kept
+                # exactly as-is here, just far cheaper per tick now that it's reading
+                # a small cached ID list instead of walking every device in Indigo.
+                # Only when none of those are configured at all does the loop fall
+                # back to the long, genuinely-idle wait - and wake_event.set() (called
+                # wherever a new timer/deadline is created) interrupts that wait
+                # immediately if something starts needing attention sooner.
+                still_polled = any(
+                    self.device_ids_by_type.get(t) for t in (
+                        "MultiDeviceVirtualDimmer", "DimmerClamp", "BrightnessFollow",
+                        "SceneDevice", "SceneMonitor", "AutoOffTimer", "MotionExtendTimer",
+                        "PresetCycler",
+                    )
+                )
+                if still_polled:
+                    wait_seconds = 1.0
+                else:
+                    wait_seconds = 60.0
+                    if self.next_deadlines:
+                        wait_seconds = max(0.1, min(wait_seconds, min(self.next_deadlines.values()) - time.time()))
+                
+                self.wake_event.wait(wait_seconds)
+                self.wake_event.clear()
         except self.StopThread:
             pass
     
@@ -2668,7 +3812,7 @@ class Plugin(indigo.PluginBase):
     # Auto-Off Timer devices, rather than relying on it picking up <UiDisplayStateId> from
     # Devices.xml on its own for a relay-type device (which defaults hard to onOffState).
     def getDeviceDisplayStateId(self, dev):
-        if dev.deviceTypeId == "AutoOffTimer":
+        if dev.deviceTypeId in ("AutoOffTimer", "MotionExtendTimer"):
             return "timeRemainingDisplay"
         return super().getDeviceDisplayStateId(dev)
     
@@ -2679,6 +3823,7 @@ class Plugin(indigo.PluginBase):
     # we need the device to have, and to clean up old properties.
     def deviceStartComm(self, dev):
         # self.log_debug(f"deviceStartComm: {dev.name}")
+        self._register_device(dev)
 
         props = dev.pluginProps
         if dev.deviceTypeId == 'myColorType':
@@ -2734,10 +3879,11 @@ class Plugin(indigo.PluginBase):
                     except Exception:
                         pass
                 
-                dev.updateStateOnServer("onOffState", is_running)
-                self._update_autoofftimer_remaining(dev, remaining)
+                self._apply_state(dev, "onOffState", is_running)
+                self._update_autoofftimer_remaining(dev, remaining, force=True)
+                self._set_timer_icon(dev, is_running)
                 if "durationMinutes" not in dev.states or dev.states.get("durationMinutes") is None:
-                    dev.updateStateOnServer("durationMinutes", 0)
+                    self._apply_state(dev, "durationMinutes", 0)
                 
                 # Indigo only re-reads UiDisplayStateId from Devices.xml at specific moments
                 # (device creation, config dialog saves) - this forces it to recheck now, so
@@ -2748,7 +3894,156 @@ class Plugin(indigo.PluginBase):
                 self.log_info(f"Auto-Off Timer '{dev.name}' initialized ({'running' if is_running else 'idle'})")
             except Exception as e:
                 self.logger.error(f"Error initializing Auto-Off Timer {dev.name}: {e}")
+        
+        elif dev.deviceTypeId == 'MotionExtendTimer':
+            try:
+                motion_id_raw = dev.pluginProps.get("motionSensor")
+                is_running = False
+                remaining = 0.0
+                
+                end_ts_raw = dev.pluginProps.get("timerEndTimestamp", "")
+                if end_ts_raw:
+                    end_ts = float(end_ts_raw)
+                    now = time.time()
+                    if now < end_ts:
+                        is_running = True
+                        remaining = end_ts - now
+                    else:
+                        target_id_raw = dev.pluginProps.get("targetDevice")
+                        if target_id_raw:
+                            try:
+                                indigo.device.turnOff(int(target_id_raw))
+                            except Exception as e:
+                                self.logger.error(f"Error turning off target for Motion-Extend Timer {dev.name}: {e}")
+                        catchup_props = dev.pluginProps
+                        catchup_props["timerEndTimestamp"] = ""
+                        dev.replacePluginPropsOnServer(catchup_props)
+                
+                if motion_id_raw:
+                    try:
+                        motion_dev = indigo.devices[int(motion_id_raw)]
+                        self.motionext_last_state[dev.id] = bool(motion_dev.onState) if hasattr(motion_dev, 'onState') else False
+                    except Exception:
+                        pass
+                
+                self._apply_state(dev, "onOffState", is_running)
+                self._update_autoofftimer_remaining(dev, remaining, force=True)
+                self._set_timer_icon(dev, is_running)
+                if "durationMinutes" not in dev.states or dev.states.get("durationMinutes") is None:
+                    self._apply_state(dev, "durationMinutes", 0)
+                if "lastMotionTime" not in dev.states or dev.states.get("lastMotionTime") is None:
+                    self._apply_state(dev, "lastMotionTime", "")
+                
+                dev.stateListOrDisplayStateIdChanged()
+                self.log_info(f"Motion-Extend Timer '{dev.name}' initialized ({'running' if is_running else 'idle'})")
+            except Exception as e:
+                self.logger.error(f"Error initializing Motion-Extend Timer {dev.name}: {e}")
+        
+        elif dev.deviceTypeId == 'DimmerClamp':
+            try:
+                target_id_raw = dev.pluginProps.get("targetDevice")
+                brightness = 0
+                if target_id_raw:
+                    try:
+                        target_dev = indigo.devices[int(target_id_raw)]
+                        brightness = target_dev.brightness if hasattr(target_dev, 'brightness') else (100 if target_dev.onState else 0)
+                    except Exception:
+                        pass
+                self._apply_states(dev, {
+                    "brightnessLevel": brightness,
+                    "onOffState": brightness > 0,
+                })
+                self.dimmerclamp_last_target[dev.id] = brightness
+                self.log_info(f"Dimmer Clamp '{dev.name}' initialized at {brightness}%")
+            except Exception as e:
+                self.logger.error(f"Error initializing Dimmer Clamp {dev.name}: {e}")
+        
+        elif dev.deviceTypeId == 'BrightnessFollow':
+            try:
+                self.brightnessfollow_last_source[dev.id] = None  # Force a sync on the first monitoring tick
+                self.log_info(f"Brightness Follow '{dev.name}' initialized")
+            except Exception as e:
+                self.logger.error(f"Error initializing Brightness Follow {dev.name}: {e}")
+        
+        elif dev.deviceTypeId == 'PresetCycler':
+            try:
+                values = self._presetcycler_values(dev)
+                current_index = dev.states.get("currentPresetIndex", 0) or 0
+                current_index = max(0, min(len(values) - 1, current_index)) if values else 0
+                current_value = values[current_index] if values else 0
+                
+                self._apply_states(dev, {
+                    "currentPresetIndex": current_index,
+                    "currentPresetValue": current_value,
+                    "totalPresets": len(values),
+                })
+                if "brightnessLevel" not in dev.states or dev.states.get("brightnessLevel") is None:
+                    self._apply_state(dev, "brightnessLevel", 0)
+                if "onOffState" not in dev.states or dev.states.get("onOffState") is None:
+                    self._apply_state(dev, "onOffState", False)
+                
+                self.log_info(f"Preset Cycler '{dev.name}' initialized ({len(values)} preset(s))")
+            except Exception as e:
+                self.logger.error(f"Error initializing Preset Cycler {dev.name}: {e}")
+        
+        elif dev.deviceTypeId == 'DeviceWatchdog':
+            try:
+                self._apply_state(dev, "onOffState", False)
+                if "staleDeviceCount" not in dev.states or dev.states.get("staleDeviceCount") is None:
+                    self._apply_state(dev, "staleDeviceCount", 0)
+                if "staleDeviceNames" not in dev.states or dev.states.get("staleDeviceNames") is None:
+                    self._apply_state(dev, "staleDeviceNames", "")
+                if "missingDeviceCount" not in dev.states or dev.states.get("missingDeviceCount") is None:
+                    self._apply_state(dev, "missingDeviceCount", 0)
+                self.watchdog_last_problem[dev.id] = None  # Force an initial edge-check, no false alert on startup
+                self.log_info(f"Device Watchdog '{dev.name}' initialized")
+            except Exception as e:
+                self.logger.error(f"Error initializing Device Watchdog {dev.name}: {e}")
+        
+        elif dev.deviceTypeId == 'VacationSimulator':
+            try:
+                # Always starts idle on plugin/Indigo restart rather than auto-resuming -
+                # turn it back on manually (or via a trigger) if you want it running
+                # continuously across restarts.
+                self._apply_states(dev, {
+                    "onOffState": False,
+                    "nextActivationTime": "Idle",
+                })
+                if "lastActivityLog" not in dev.states or dev.states.get("lastActivityLog") is None:
+                    self._apply_state(dev, "lastActivityLog", "")
+                self.log_info(f"Vacation Simulator '{dev.name}' initialized (idle)")
+            except Exception as e:
+                self.logger.error(f"Error initializing Vacation Simulator {dev.name}: {e}")
+        
+        elif dev.deviceTypeId == 'VirtualGroupPro':
+            try:
+                self._apply_states(dev, {
+                    "sequenceRunning": False,
+                    "sequenceDirection": "Idle",
+                })
+                if "sequenceProgress" not in dev.states or dev.states.get("sequenceProgress") is None:
+                    self._apply_state(dev, "sequenceProgress", "")
+                if "sequenceProgressPercent" not in dev.states or dev.states.get("sequenceProgressPercent") is None:
+                    self._apply_state(dev, "sequenceProgressPercent", 0)
+                if "activePreset" not in dev.states or dev.states.get("activePreset") is None:
+                    self._apply_state(dev, "activePreset", "")
+                if "missingDeviceCount" not in dev.states or dev.states.get("missingDeviceCount") is None:
+                    self._apply_state(dev, "missingDeviceCount", 0)
+                self.log_info(f"Virtual Group Pro '{dev.name}' initialized")
+            except Exception as e:
+                self.logger.error(f"Error initializing Virtual Group Pro {dev.name}: {e}")
 
+    ########################################
+    def deviceStopComm(self, dev):
+        """Called when a device is disabled or the plugin stops - drop it from the
+        cached ID registry so the main loop stops checking it until it starts again."""
+        self._unregister_device(dev.id, dev.deviceTypeId)
+    
+    def deviceDeleted(self, dev):
+        """Called when one of our devices is deleted - same cleanup as deviceStopComm."""
+        self._unregister_device(dev.id, dev.deviceTypeId)
+        indigo.PluginBase.deviceDeleted(self, dev)
+    
     ########################################
     def validateDeviceConfigUi(self, values_dict, type_id, dev_id):
         return (True, values_dict)
@@ -2787,8 +4082,10 @@ class Plugin(indigo.PluginBase):
                 self.log_info(f"Relay2Dimmer '{dev.name}': {target_level}% → {rounded_level}%")
                 
                 # Update device state immediately
-                dev.updateStateOnServer("brightnessLevel", rounded_level)
-                dev.updateStateOnServer("onOffState", rounded_level > 0)
+                self._apply_states(dev, {
+                    "brightnessLevel": rounded_level,
+                    "onOffState": rounded_level > 0,
+                })
                 
                 # Schedule relay changes with 1 second delay
                 def apply_with_delay():
@@ -2838,8 +4135,10 @@ class Plugin(indigo.PluginBase):
                 self.log_detailed(f"[MVDD-ACTION] Cooldown set until {time.strftime('%H:%M:%S', time.localtime(cooldown_time))}")
                 
                 # Update virtual dimmer state
-                dev.updateStateOnServer("brightnessLevel", target_brightness)
-                dev.updateStateOnServer("onOffState", target_brightness > 0)
+                self._apply_states(dev, {
+                    "brightnessLevel": target_brightness,
+                    "onOffState": target_brightness > 0,
+                })
                 
                 # Store for monitoring
                 self.multi_device_last_brightness[dev.id] = target_brightness
@@ -2879,9 +4178,11 @@ class Plugin(indigo.PluginBase):
                 speed_names = ['off', 'low', 'medium', 'high']
                 self.log_detailed(f"Relay2Fan '{dev.name}': setting to {speed_names[target_speed_index]}")
                 
-                dev.updateStateOnServer("speedIndex", target_speed_index)
-                dev.updateStateOnServer("speedLevel", level)
-                dev.updateStateOnServer("onOffState", target_speed_index > 0)
+                self._apply_states(dev, {
+                    "speedIndex": target_speed_index,
+                    "speedLevel": level,
+                    "onOffState": target_speed_index > 0,
+                })
                 
                 relay1_on, relay2_on = self._level_to_relay_states(level)
                 
@@ -2900,7 +4201,7 @@ class Plugin(indigo.PluginBase):
             ###### TURN ON ######
             if action.deviceAction == indigo.kDeviceAction.TurnOn:
                 self.log_detailed(f"Manually turning ON Scene Monitor \"{dev.name}\"")
-                dev.updateStateOnServer("onOffState", True)
+                self._apply_state(dev, "onOffState", True)
                 
                 # Execute the ON action group if configured
                 on_action_group = dev.pluginProps.get('onActionGroup')
@@ -2910,7 +4211,7 @@ class Plugin(indigo.PluginBase):
             ###### TURN OFF ######
             elif action.deviceAction == indigo.kDeviceAction.TurnOff:
                 self.log_detailed(f"Manually turning OFF Scene Monitor \"{dev.name}\"")
-                dev.updateStateOnServer("onOffState", False)
+                self._apply_state(dev, "onOffState", False)
                 
                 # Execute the OFF action group if configured
                 off_action_group = dev.pluginProps.get('offActionGroup')
@@ -2939,7 +4240,7 @@ class Plugin(indigo.PluginBase):
                         pause_event = self.sunrise_pause_events.get(dev.id)
                         if pause_event:
                             pause_event.clear()
-                    dev.updateStateOnServer("status", "Running")
+                    self._apply_state(dev, "status", "Running")
                 
                 elif current_status in ["Idle", "Complete"]:
                     # Start new simulation
@@ -2958,10 +4259,12 @@ class Plugin(indigo.PluginBase):
                         self.sunrise_pause_events[dev.id] = threading.Event()
                     
                     # Update device state
-                    dev.updateStateOnServer("onOffState", True)
-                    dev.updateStateOnServer("status", "Running")
-                    dev.updateStateOnServer("duration", int(dev.pluginProps.get("duration", "300")))
-                    dev.updateStateOnServer("percentageComplete", 0)
+                    self._apply_states(dev, {
+                        "onOffState": True,
+                        "status": "Running",
+                        "duration": int(dev.pluginProps.get("duration", "300")),
+                        "percentageComplete": 0,
+                    })
                     
                     # Start thread
                     thread = threading.Thread(target=self._sunrise_thread, args=(dev.id,))
@@ -2990,11 +4293,13 @@ class Plugin(indigo.PluginBase):
                     self._execute_action_group(stop_action_group)
                 
                 # Update device state
-                dev.updateStateOnServer("onOffState", False)
-                dev.updateStateOnServer("status", "Idle")
-                dev.updateStateOnServer("durationRemaining", 0)
-                dev.updateStateOnServer("percentageComplete", 0)
-                dev.updateStateOnServer("displayString", "Idle")
+                self._apply_states(dev, {
+                    "onOffState": False,
+                    "status": "Idle",
+                    "durationRemaining": 0,
+                    "percentageComplete": 0,
+                    "displayString": "Idle",
+                })
             
             ###### TOGGLE ######
             elif action.deviceAction == indigo.kDeviceAction.Toggle:
@@ -3032,7 +4337,7 @@ class Plugin(indigo.PluginBase):
                     self._execute_action_group(on_action_group)
                 
                 # Update scene device state
-                dev.updateStateOnServer("onOffState", True)
+                self._apply_state(dev, "onOffState", True)
                 
                 # Cancel any pending OFF timer
                 with self.scene_lock:
@@ -3112,7 +4417,7 @@ class Plugin(indigo.PluginBase):
                         self._execute_action_group(off_action_group)
                 
                 # Update scene device state
-                dev.updateStateOnServer("onOffState", False)
+                self._apply_state(dev, "onOffState", False)
                 
                 # Set a timer to check in 10 seconds if devices match the scene
                 with self.scene_lock:
@@ -3162,6 +4467,194 @@ class Plugin(indigo.PluginBase):
             
             return
         
+        # Handle Motion-Extend Timer devices - same pattern as Auto-Off Timer: forward
+        # to the target and let the monitoring loop reconcile the timer state.
+        if dev.deviceTypeId == "MotionExtendTimer":
+            target_id_raw = dev.pluginProps.get("targetDevice")
+            if not target_id_raw:
+                self.log_warning(f"Motion-Extend Timer '{dev.name}' has no target device configured")
+                return
+            
+            try:
+                target_id = int(target_id_raw)
+                target_dev = indigo.devices[target_id]
+            except Exception as e:
+                self.logger.error(f"Motion-Extend Timer '{dev.name}': error finding target device: {e}")
+                return
+            
+            if action.deviceAction == indigo.kDeviceAction.TurnOn:
+                self.log_detailed(f"Motion-Extend Timer '{dev.name}': turning ON '{target_dev.name}' (restarting timer fresh)")
+                indigo.device.turnOn(target_id)
+                self._start_autoofftimer(dev, force_fresh=True)
+            elif action.deviceAction == indigo.kDeviceAction.TurnOff:
+                self.log_detailed(f"Motion-Extend Timer '{dev.name}': turning OFF '{target_dev.name}'")
+                indigo.device.turnOff(target_id)
+                props = dev.pluginProps
+                props["timerEndTimestamp"] = ""
+                dev.replacePluginPropsOnServer(props)
+                self._apply_state(dev, "onOffState", False)
+                self._update_autoofftimer_remaining(dev, 0, force=True)
+                self._set_timer_icon(dev, False)
+            elif action.deviceAction == indigo.kDeviceAction.Toggle:
+                if target_dev.onState:
+                    self.log_detailed(f"Motion-Extend Timer '{dev.name}': toggling OFF '{target_dev.name}'")
+                    indigo.device.turnOff(target_id)
+                    props = dev.pluginProps
+                    props["timerEndTimestamp"] = ""
+                    dev.replacePluginPropsOnServer(props)
+                    self._apply_state(dev, "onOffState", False)
+                    self._update_autoofftimer_remaining(dev, 0, force=True)
+                    self._set_timer_icon(dev, False)
+                else:
+                    self.log_detailed(f"Motion-Extend Timer '{dev.name}': toggling ON '{target_dev.name}'")
+                    indigo.device.turnOn(target_id)
+                    self._start_autoofftimer(dev, force_fresh=True)
+            
+            return
+        
+        # Handle Dimmer Min/Max Clamp devices - clamp whatever's requested, then forward
+        # to the real target and mirror the resulting level back onto ourselves.
+        if dev.deviceTypeId == "DimmerClamp":
+            target_id_raw = dev.pluginProps.get("targetDevice")
+            if not target_id_raw:
+                self.log_warning(f"Dimmer Clamp '{dev.name}' has no target device configured")
+                return
+            
+            try:
+                target_id = int(target_id_raw)
+            except (ValueError, TypeError):
+                self.logger.error(f"Dimmer Clamp '{dev.name}': invalid target device")
+                return
+            
+            min_b, max_b = self._dimmerclamp_bounds(dev)
+            current = dev.brightness if hasattr(dev, 'brightness') else dev.states.get('brightnessLevel', 0)
+            requested = None
+            
+            if action.deviceAction == indigo.kDeviceAction.TurnOn:
+                requested = max_b
+            elif action.deviceAction == indigo.kDeviceAction.TurnOff:
+                requested = 0
+            elif action.deviceAction == indigo.kDeviceAction.SetBrightness:
+                requested = action.actionValue
+            elif action.deviceAction == indigo.kDeviceAction.BrightenBy:
+                requested = current + action.actionValue
+            elif action.deviceAction == indigo.kDeviceAction.DimBy:
+                requested = current - action.actionValue
+            elif action.deviceAction == indigo.kDeviceAction.Toggle:
+                requested = 0 if current > 0 else max_b
+            
+            if requested is None:
+                return
+            
+            # The floor only applies while on - 0 (fully off) always stays 0
+            if requested <= 0:
+                clamped = 0
+            else:
+                clamped = max(min_b, min(max_b, requested))
+            
+            self.log_detailed(f"Dimmer Clamp '{dev.name}': requested {requested}% -> clamped to {clamped}% (range {min_b}-{max_b}%)")
+            
+            try:
+                if clamped <= 0:
+                    indigo.device.turnOff(target_id)
+                else:
+                    indigo.dimmer.setBrightness(target_id, value=clamped)
+            except Exception as e:
+                self.logger.error(f"Dimmer Clamp '{dev.name}': error setting target brightness: {e}")
+                return
+            
+            self._apply_states(dev, {
+                "brightnessLevel": clamped,
+                "onOffState": clamped > 0,
+            })
+            self.dimmerclamp_last_target[dev.id] = clamped
+            return
+        
+        # Handle Preset Cycler devices - turning on starts at the first preset,
+        # turning off just turns the target off (position is remembered for next time).
+        if dev.deviceTypeId == "PresetCycler":
+            target_id_raw = dev.pluginProps.get("targetDevice")
+            if not target_id_raw:
+                self.log_warning(f"Preset Cycler '{dev.name}' has no target device configured")
+                return
+            
+            if action.deviceAction == indigo.kDeviceAction.TurnOn:
+                self.log_detailed(f"Preset Cycler '{dev.name}': turning ON at first preset")
+                self._presetcycler_apply(dev, 0)
+            elif action.deviceAction == indigo.kDeviceAction.TurnOff:
+                self.log_detailed(f"Preset Cycler '{dev.name}': turning OFF")
+                try:
+                    indigo.device.turnOff(int(target_id_raw))
+                except Exception as e:
+                    self.logger.error(f"Preset Cycler '{dev.name}': error turning off target: {e}")
+                props = dev.pluginProps
+                props["nextStepTimestamp"] = ""
+                dev.replacePluginPropsOnServer(props)
+                self._apply_states(dev, {
+                    "brightnessLevel": 0,
+                    "onOffState": False,
+                })
+            elif action.deviceAction == indigo.kDeviceAction.Toggle:
+                if dev.onState:
+                    self.log_detailed(f"Preset Cycler '{dev.name}': toggling OFF")
+                    try:
+                        indigo.device.turnOff(int(target_id_raw))
+                    except Exception as e:
+                        self.logger.error(f"Preset Cycler '{dev.name}': error turning off target: {e}")
+                    props = dev.pluginProps
+                    props["nextStepTimestamp"] = ""
+                    dev.replacePluginPropsOnServer(props)
+                    self._apply_states(dev, {
+                        "brightnessLevel": 0,
+                        "onOffState": False,
+                    })
+                else:
+                    self.log_detailed(f"Preset Cycler '{dev.name}': toggling ON at first preset")
+                    self._presetcycler_apply(dev, 0)
+            
+            return
+        
+        # Handle Vacation/Presence Simulator devices - start/stop the background loop.
+        if dev.deviceTypeId == "VacationSimulator":
+            if action.deviceAction == indigo.kDeviceAction.TurnOn:
+                self.log_detailed(f"Vacation Simulator '{dev.name}': starting")
+                self._apply_state(dev, "onOffState", True)
+                self._start_vacation_simulator(dev)
+            elif action.deviceAction == indigo.kDeviceAction.TurnOff:
+                self.log_detailed(f"Vacation Simulator '{dev.name}': stopping")
+                self._apply_state(dev, "onOffState", False)
+                self._stop_vacation_simulator(dev.id)
+            elif action.deviceAction == indigo.kDeviceAction.Toggle:
+                if dev.onState:
+                    self.log_detailed(f"Vacation Simulator '{dev.name}': stopping")
+                    self._apply_state(dev, "onOffState", False)
+                    self._stop_vacation_simulator(dev.id)
+                else:
+                    self.log_detailed(f"Vacation Simulator '{dev.name}': starting")
+                    self._apply_state(dev, "onOffState", True)
+                    self._start_vacation_simulator(dev)
+            
+            return
+        
+        # Handle Virtual Group Pro devices - start a cancellable background sequence
+        # rather than blocking this call for the whole stagger duration.
+        if dev.deviceTypeId == "VirtualGroupPro":
+            if action.deviceAction == indigo.kDeviceAction.TurnOn:
+                self.log_detailed(f"Virtual Group Pro '{dev.name}': turning ON")
+                self._start_group_sequence(dev, turning_on=True, preset_key="on")
+            elif action.deviceAction == indigo.kDeviceAction.TurnOff:
+                self.log_detailed(f"Virtual Group Pro '{dev.name}': turning OFF")
+                self._start_group_sequence(dev, turning_on=False, preset_key=None)
+            elif action.deviceAction == indigo.kDeviceAction.Toggle:
+                if dev.onState:
+                    self.log_detailed(f"Virtual Group Pro '{dev.name}': toggling OFF")
+                    self._start_group_sequence(dev, turning_on=False, preset_key=None)
+                else:
+                    self.log_detailed(f"Virtual Group Pro '{dev.name}': toggling ON")
+                    self._start_group_sequence(dev, turning_on=True, preset_key="on")
+            
+            return
+        
         # Original device control code for other device types
         ###### TURN ON ######
         if action.deviceAction == indigo.kDeviceAction.TurnOn:
@@ -3174,7 +4667,7 @@ class Plugin(indigo.PluginBase):
                 self.log_detailed(f"sent \"{dev.name}\" on")
 
                 # And then tell the Indigo Server to update the state.
-                dev.updateStateOnServer("onOffState", True)
+                self._apply_state(dev, "onOffState", True)
             else:
                 # Else log failure but do NOT update state on Indigo Server.
                 self.logger.error(f"send \"{dev.name}\" on failed")
@@ -3190,7 +4683,7 @@ class Plugin(indigo.PluginBase):
                 self.log_detailed(f"sent \"{dev.name}\" off")
 
                 # And then tell the Indigo Server to update the state:
-                dev.updateStateOnServer("onOffState", False)
+                self._apply_state(dev, "onOffState", False)
             else:
                 # Else log failure but do NOT update state on Indigo Server.
                 self.logger.error(f"send \"{dev.name}\" off failed")
@@ -3210,7 +4703,7 @@ class Plugin(indigo.PluginBase):
                 self.log_detailed(f"sent \"{dev.name}\" toggle")
 
                 # And then tell the Indigo Server to update the state:
-                dev.updateStateOnServer("onOffState", new_on_state)
+                self._apply_state(dev, "onOffState", new_on_state)
             else:
                 # Else log failure but do NOT update state on Indigo Server.
                 self.logger.error(f"send \"{dev.name}\" toggle failed")
@@ -3227,7 +4720,7 @@ class Plugin(indigo.PluginBase):
                 self.log_detailed(f"sent \"{dev.name}\" set brightness to {new_brightness}")
 
                 # And then tell the Indigo Server to update the state:
-                dev.updateStateOnServer("brightnessLevel", new_brightness)
+                self._apply_state(dev, "brightnessLevel", new_brightness)
             else:
                 # Else log failure but do NOT update state on Indigo Server.
                 self.logger.error(f"send \"{dev.name}\" set brightness to {new_brightness} failed")
@@ -3244,7 +4737,7 @@ class Plugin(indigo.PluginBase):
                 self.log_detailed(f"sent \"{dev.name}\" brighten to {new_brightness}")
 
                 # And then tell the Indigo Server to update the state:
-                dev.updateStateOnServer("brightnessLevel", new_brightness)
+                self._apply_state(dev, "brightnessLevel", new_brightness)
             else:
                 # Else log failure but do NOT update state on Indigo Server.
                 self.logger.error(f"send \"{dev.name}\" brighten to {new_brightness} failed")
@@ -3261,7 +4754,7 @@ class Plugin(indigo.PluginBase):
                 self.log_detailed(f"sent \"{dev.name}\" dim to {new_brightness}")
 
                 # And then tell the Indigo Server to update the state:
-                dev.updateStateOnServer("brightnessLevel", new_brightness)
+                self._apply_state(dev, "brightnessLevel", new_brightness)
             else:
                 # Else log failure but do NOT update state on Indigo Server.
                 self.logger.error(f"send \"{dev.name}\" dim to {new_brightness} failed")

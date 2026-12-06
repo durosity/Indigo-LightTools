@@ -102,4 +102,100 @@
             </Field>
         </ConfigUI>
     </Action>
+    
+    <!-- Motion-Extend Timer Action -->
+    <Action id="extendMotionTimer" deviceFilter="self.MotionExtendTimer">
+        <Name>Extend Timer</Name>
+        <CallbackMethod>extendMotionTimer</CallbackMethod>
+        <ConfigUI>
+            <Field id="targetDeviceId" type="menu">
+                <Label>Motion-Extend Timer Device:</Label>
+                <List class="self" filter="self.MotionExtendTimer" method="getDeviceList"/>
+            </Field>
+            <Field id="extendInfo" type="label">
+                <Label>Manually restarts the timer with a full fresh duration, as if motion had just been detected. Useful for wiring to a sensor type this device's own picker doesn't cover well, or any other "still occupied" signal.</Label>
+            </Field>
+        </ConfigUI>
+    </Action>
+    
+    <!-- Preset Cycler Actions -->
+    <Action id="presetCyclerNext" deviceFilter="self.PresetCycler">
+        <Name>Next Preset</Name>
+        <CallbackMethod>presetCyclerStep</CallbackMethod>
+        <ConfigUI>
+            <Field id="targetDeviceId" type="menu">
+                <Label>Preset Cycler Device:</Label>
+                <List class="self" filter="self.PresetCycler" method="getDeviceList"/>
+            </Field>
+            <Field id="direction" type="textfield" hidden="true" defaultValue="1">
+                <Label/>
+            </Field>
+        </ConfigUI>
+    </Action>
+    
+    <Action id="presetCyclerPrevious" deviceFilter="self.PresetCycler">
+        <Name>Previous Preset</Name>
+        <CallbackMethod>presetCyclerStep</CallbackMethod>
+        <ConfigUI>
+            <Field id="targetDeviceId" type="menu">
+                <Label>Preset Cycler Device:</Label>
+                <List class="self" filter="self.PresetCycler" method="getDeviceList"/>
+            </Field>
+            <Field id="direction" type="textfield" hidden="true" defaultValue="-1">
+                <Label/>
+            </Field>
+        </ConfigUI>
+    </Action>
+    
+    <Action id="presetCyclerReset" deviceFilter="self.PresetCycler">
+        <Name>Reset to First Preset</Name>
+        <CallbackMethod>presetCyclerReset</CallbackMethod>
+        <ConfigUI>
+            <Field id="targetDeviceId" type="menu">
+                <Label>Preset Cycler Device:</Label>
+                <List class="self" filter="self.PresetCycler" method="getDeviceList"/>
+            </Field>
+        </ConfigUI>
+    </Action>
+    
+    <!-- Virtual Group Pro Actions -->
+    <Action id="captureGroupPresetAction" deviceFilter="self.VirtualGroupPro">
+        <Name>Capture Preset</Name>
+        <CallbackMethod>captureGroupPresetAction</CallbackMethod>
+        <ConfigUI>
+            <Field id="targetDeviceId" type="menu">
+                <Label>Virtual Group Pro Device:</Label>
+                <List class="self" filter="self.VirtualGroupPro" method="getDeviceList"/>
+            </Field>
+            <Field id="presetKey" type="menu" defaultValue="on">
+                <Label>Preset to Capture:</Label>
+                <List>
+                    <Option value="on">On Preset</Option>
+                    <Option value="presetB">Preset B</Option>
+                    <Option value="presetC">Preset C</Option>
+                </List>
+            </Field>
+        </ConfigUI>
+    </Action>
+    
+    <Action id="applyGroupPreset" deviceFilter="self.VirtualGroupPro">
+        <Name>Apply Preset</Name>
+        <CallbackMethod>applyGroupPreset</CallbackMethod>
+        <ConfigUI>
+            <Field id="targetDeviceId" type="menu">
+                <Label>Virtual Group Pro Device:</Label>
+                <List class="self" filter="self.VirtualGroupPro" method="getDeviceList"/>
+            </Field>
+            <Field id="presetKey" type="menu" defaultValue="presetB">
+                <Label>Preset to Apply:</Label>
+                <List>
+                    <Option value="presetB">Preset B</Option>
+                    <Option value="presetC">Preset C</Option>
+                </List>
+            </Field>
+            <Field id="applyInfo" type="label">
+                <Label>Replays the chosen preset across the group's members, using the same stagger/jitter/fade settings as turning the group ON.</Label>
+            </Field>
+        </ConfigUI>
+    </Action>
 </Actions>

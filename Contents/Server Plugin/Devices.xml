@@ -429,4 +429,584 @@
         <UiDisplayStateId>timeRemainingDisplay</UiDisplayStateId>
         <SupportsOnState>true</SupportsOnState>
     </Device>
+    
+    <Device type="relay" id="VirtualGroupPro">
+        <Name>Virtual Group Pro</Name>
+        <ConfigUI>
+            <Field id="instructionsLabel" type="label">
+                <Label>Groups dimmers and relays into one virtual device. Capture a preset of their current states, then turning this device ON (or applying an alternate preset) replays those states across the group - optionally staggered, jittered, and fading in - instead of snapping everything at once.</Label>
+            </Field>
+            
+            <Field id="separator1" type="separator"/>
+            
+            <Field id="memberDevices" type="list" rows="8">
+                <Label>Member Devices:</Label>
+                <List class="self" method="getDeviceList"/>
+            </Field>
+            
+            <Field id="groupOnLogic" type="menu" defaultValue="allOn">
+                <Label>Group reads as ON when:</Label>
+                <List>
+                    <Option value="allOn">All members are ON</Option>
+                    <Option value="anyOn">Any member is ON</Option>
+                </List>
+            </Field>
+            
+            <Field id="dimmerOnLogic" type="menu" defaultValue="savedValue">
+                <Label>A dimmer member counts as ON when:</Label>
+                <List>
+                    <Option value="savedValue">Brightness matches the On preset</Option>
+                    <Option value="anyBrightness">Brightness is above 0</Option>
+                </List>
+            </Field>
+            
+            <Field id="relayOnLogic" type="menu" defaultValue="savedValue">
+                <Label>A relay member counts as ON when:</Label>
+                <List>
+                    <Option value="savedValue">State matches the On preset</Option>
+                    <Option value="on">Simply ON</Option>
+                </List>
+            </Field>
+            
+            <Field id="separator2" type="separator"/>
+            
+            <Field id="captureOnButton" type="button">
+                <Label/>
+                <Title>Capture Current States as "On" Preset</Title>
+                <CallbackMethod>captureGroupPresetOn</CallbackMethod>
+            </Field>
+            
+            <Field id="captureOnInfo" type="label" fontColor="darkgray" fontSize="small">
+                <Label>Click to capture every selected member's current brightness/on-off state as the "On" preset. Re-click any time to refresh it - this always overwrites the whole preset with current live values.</Label>
+            </Field>
+            
+            <Field id="separator3" type="separator"/>
+            
+            <Field id="sequenceOrderOverride" type="textfield">
+                <Label>Sequence Order (optional):</Label>
+            </Field>
+            
+            <Field id="sequenceOrderInfo" type="label" fontColor="darkgray" fontSize="small">
+                <Label>Comma-separated device IDs to fire in a specific order. Leave blank to use the order members were captured in.</Label>
+            </Field>
+            
+            <Field id="separator4" type="separator"/>
+            
+            <Field id="staggerOnSeconds" type="textfield" defaultValue="0">
+                <Label>Delay between devices, turning ON (seconds):</Label>
+            </Field>
+            
+            <Field id="staggerOffEnabled" type="checkbox" defaultValue="false">
+                <Label>Also stagger turning OFF</Label>
+            </Field>
+            
+            <Field id="staggerOffSeconds" type="textfield" defaultValue="0">
+                <Label>Delay between devices, turning OFF (seconds):</Label>
+            </Field>
+            
+            <Field id="reverseOffOrder" type="checkbox" defaultValue="false">
+                <Label>Reverse the order when turning off (last on, first off)</Label>
+            </Field>
+            
+            <Field id="jitterMaxSeconds" type="textfield" defaultValue="0">
+                <Label>Random jitter, up to (seconds):</Label>
+            </Field>
+            
+            <Field id="jitterInfo" type="label" fontColor="darkgray" fontSize="small">
+                <Label>Adds a random extra 0-N seconds on top of the delay above before each device, so a sequence feels a little less mechanical. Set to 0 to disable.</Label>
+            </Field>
+            
+            <Field id="separator5" type="separator"/>
+            
+            <Field id="fadeInEnabled" type="checkbox" defaultValue="false">
+                <Label>Fade dimmers in as they start, rather than snapping to the preset</Label>
+            </Field>
+            
+            <Field id="fadeInSeconds" type="textfield" defaultValue="2">
+                <Label>Fade-in duration per dimmer (seconds):</Label>
+            </Field>
+            
+            <Field id="separator6" type="separator"/>
+            
+            <Field id="actionGroupLabel" type="label">
+                <Label>Optional: Select action groups to run when a sequence starts or completes</Label>
+            </Field>
+            
+            <Field id="sequenceStartedActionGroup" type="menu">
+                <Label>Sequence Started Action Group:</Label>
+                <List class="self" method="getActionGroupList"/>
+            </Field>
+            
+            <Field id="sequenceCompleteActionGroup" type="menu">
+                <Label>Sequence Complete Action Group:</Label>
+                <List class="self" method="getActionGroupList"/>
+            </Field>
+            
+            <Field id="separator7" type="separator"/>
+            
+            <Field id="altPresetsLabel" type="label">
+                <Label>Optional: up to two extra named presets (e.g. "Movie", "Reading"), applied via their own actions instead of the On/Off states</Label>
+            </Field>
+            
+            <Field id="presetBName" type="textfield" defaultValue="Preset B">
+                <Label>Preset B Name:</Label>
+            </Field>
+            
+            <Field id="captureBButton" type="button">
+                <Label/>
+                <Title>Capture Current States as Preset B</Title>
+                <CallbackMethod>captureGroupPresetB</CallbackMethod>
+            </Field>
+            
+            <Field id="presetCName" type="textfield" defaultValue="Preset C">
+                <Label>Preset C Name:</Label>
+            </Field>
+            
+            <Field id="captureCButton" type="button">
+                <Label/>
+                <Title>Capture Current States as Preset C</Title>
+                <CallbackMethod>captureGroupPresetC</CallbackMethod>
+            </Field>
+            
+            <Field id="presetOnJson" type="textfield" hidden="true" defaultValue="{}">
+                <Label>On Preset Data (hidden)</Label>
+            </Field>
+            
+            <Field id="presetBJson" type="textfield" hidden="true" defaultValue="{}">
+                <Label>Preset B Data (hidden)</Label>
+            </Field>
+            
+            <Field id="presetCJson" type="textfield" hidden="true" defaultValue="{}">
+                <Label>Preset C Data (hidden)</Label>
+            </Field>
+        </ConfigUI>
+        <States>
+            <State id="sequenceRunning">
+                <ValueType boolType="OnOff">Boolean</ValueType>
+                <TriggerLabel>Sequence Running</TriggerLabel>
+                <ControlPageLabel>Sequence Running</ControlPageLabel>
+            </State>
+            <State id="sequenceDirection">
+                <ValueType>String</ValueType>
+                <TriggerLabel>Sequence Direction</TriggerLabel>
+                <ControlPageLabel>Sequence Direction</ControlPageLabel>
+            </State>
+            <State id="sequenceProgress">
+                <ValueType>String</ValueType>
+                <TriggerLabel>Sequence Progress</TriggerLabel>
+                <ControlPageLabel>Sequence Progress</ControlPageLabel>
+            </State>
+            <State id="sequenceProgressPercent">
+                <ValueType>Number</ValueType>
+                <TriggerLabel>Sequence Progress (%)</TriggerLabel>
+                <ControlPageLabel>Sequence Progress (%)</ControlPageLabel>
+            </State>
+            <State id="activePreset">
+                <ValueType>String</ValueType>
+                <TriggerLabel>Active Preset</TriggerLabel>
+                <ControlPageLabel>Active Preset</ControlPageLabel>
+            </State>
+            <State id="missingDeviceCount">
+                <ValueType>Number</ValueType>
+                <TriggerLabel>Missing Device Count</TriggerLabel>
+                <ControlPageLabel>Missing Device Count</ControlPageLabel>
+            </State>
+        </States>
+        <SupportsOnState>true</SupportsOnState>
+    </Device>
+    
+    <Device type="custom" id="MotionExtendTimer">
+        <Name>Motion-Extend Timer</Name>
+        <ConfigUI>
+            <Field id="instructionsLabel" type="label">
+                <Label>Watches a motion/occupancy sensor and keeps a target dimmer or relay on for a set duration after each motion event - every new motion event resets the countdown back to full, rather than starting fresh from zero, so continued activity keeps the light on.</Label>
+            </Field>
+            
+            <Field id="separator1" type="separator"/>
+            
+            <Field id="targetDevice" type="menu">
+                <Label>Target Device:</Label>
+                <List class="self" method="getDeviceList"/>
+            </Field>
+            
+            <Field id="motionSensor" type="menu">
+                <Label>Motion/Occupancy Sensor:</Label>
+                <List class="self" method="getAnyDeviceList"/>
+            </Field>
+            
+            <Field id="turnOnWithMotion" type="checkbox" defaultValue="true">
+                <Label>Motion also turns the target ON (not just extends it if already on)</Label>
+            </Field>
+            
+            <Field id="separator2" type="separator"/>
+            
+            <Field id="fixedDurationMinutes" type="textfield" defaultValue="15">
+                <Label>Duration after last motion (minutes):</Label>
+            </Field>
+            
+            <Field id="durationVariable" type="menu">
+                <Label>Duration Variable (optional):</Label>
+                <List class="self" method="getVariableList"/>
+            </Field>
+            
+            <Field id="durationVariableLabel" type="label" fontColor="darkgray" fontSize="small">
+                <Label>If set, overrides the fixed duration above and is re-read on every motion event.</Label>
+            </Field>
+            
+            <Field id="separator3" type="separator"/>
+            
+            <Field id="actionGroupLabel" type="label">
+                <Label>Optional: Select action groups to run when the timer (re)starts or expires</Label>
+            </Field>
+            
+            <Field id="startedActionGroup" type="menu">
+                <Label>Timer Started Action Group:</Label>
+                <List class="self" method="getActionGroupList"/>
+            </Field>
+            
+            <Field id="expiredActionGroup" type="menu">
+                <Label>Timer Expired Action Group:</Label>
+                <List class="self" method="getActionGroupList"/>
+            </Field>
+            
+            <Field id="timerEndTimestamp" type="textfield" hidden="true" defaultValue="">
+                <Label>Timer End Timestamp (hidden)</Label>
+            </Field>
+        </ConfigUI>
+        <States>
+            <State id="onOffState">
+                <ValueType boolType="OnOff">Boolean</ValueType>
+                <TriggerLabel>Timer Running</TriggerLabel>
+                <ControlPageLabel>Timer Running</ControlPageLabel>
+            </State>
+            <State id="lastMotionTime">
+                <ValueType>String</ValueType>
+                <TriggerLabel>Last Motion Time</TriggerLabel>
+                <ControlPageLabel>Last Motion Time</ControlPageLabel>
+            </State>
+            <State id="timeRemainingSeconds">
+                <ValueType>Number</ValueType>
+                <TriggerLabel>Time Remaining (seconds)</TriggerLabel>
+                <ControlPageLabel>Time Remaining (seconds)</ControlPageLabel>
+            </State>
+            <State id="timeRemainingMinutes">
+                <ValueType>Number</ValueType>
+                <TriggerLabel>Time Remaining (minutes)</TriggerLabel>
+                <ControlPageLabel>Time Remaining (minutes)</ControlPageLabel>
+            </State>
+            <State id="timeRemainingHours">
+                <ValueType>Number</ValueType>
+                <TriggerLabel>Time Remaining (hours)</TriggerLabel>
+                <ControlPageLabel>Time Remaining (hours)</ControlPageLabel>
+            </State>
+            <State id="timeRemainingDays">
+                <ValueType>Number</ValueType>
+                <TriggerLabel>Time Remaining (days)</TriggerLabel>
+                <ControlPageLabel>Time Remaining (days)</ControlPageLabel>
+            </State>
+            <State id="timeRemainingDisplay">
+                <ValueType>String</ValueType>
+                <TriggerLabel>Time Remaining</TriggerLabel>
+                <ControlPageLabel>Time Remaining</ControlPageLabel>
+            </State>
+            <State id="timeLeftDays">
+                <ValueType>Integer</ValueType>
+                <TriggerLabel>Time Left - Days</TriggerLabel>
+                <ControlPageLabel>Time Left - Days</ControlPageLabel>
+            </State>
+            <State id="timeLeftHours">
+                <ValueType>Integer</ValueType>
+                <TriggerLabel>Time Left - Hours</TriggerLabel>
+                <ControlPageLabel>Time Left - Hours</ControlPageLabel>
+            </State>
+            <State id="timeLeftMinutes">
+                <ValueType>Integer</ValueType>
+                <TriggerLabel>Time Left - Minutes</TriggerLabel>
+                <ControlPageLabel>Time Left - Minutes</ControlPageLabel>
+            </State>
+            <State id="timeLeftSeconds">
+                <ValueType>Integer</ValueType>
+                <TriggerLabel>Time Left - Seconds</TriggerLabel>
+                <ControlPageLabel>Time Left - Seconds</ControlPageLabel>
+            </State>
+            <State id="durationMinutes">
+                <ValueType>Number</ValueType>
+                <TriggerLabel>Duration (minutes)</TriggerLabel>
+                <ControlPageLabel>Duration (minutes)</ControlPageLabel>
+            </State>
+        </States>
+        <UiDisplayStateId>timeRemainingDisplay</UiDisplayStateId>
+        <SupportsOnState>true</SupportsOnState>
+    </Device>
+    
+    <Device type="dimmer" id="DimmerClamp">
+        <Name>Dimmer Min/Max Clamp</Name>
+        <ConfigUI>
+            <Field id="instructionsLabel" type="label">
+                <Label>Sits in front of a real dimmer and clamps whatever brightness it's told to within a floor/ceiling you set - useful for bulbs that flicker or drop out below a certain level, or for capping maximum brightness, without having to remember the maths in every trigger or scene that touches the light. Control this device instead of the real one.</Label>
+            </Field>
+            
+            <Field id="separator1" type="separator"/>
+            
+            <Field id="targetDevice" type="menu">
+                <Label>Target Dimmer:</Label>
+                <List class="self" method="getDeviceList"/>
+            </Field>
+            
+            <Field id="minBrightness" type="textfield" defaultValue="0">
+                <Label>Minimum Brightness (%):</Label>
+            </Field>
+            
+            <Field id="maxBrightness" type="textfield" defaultValue="100">
+                <Label>Maximum Brightness (%):</Label>
+            </Field>
+            
+            <Field id="clampInfo" type="label" fontColor="darkgray" fontSize="small">
+                <Label>Any brightness below the minimum is raised to it; any brightness above the maximum is capped at it. Turning fully off still turns the target fully off - the floor only applies while it's on.</Label>
+            </Field>
+        </ConfigUI>
+        <SupportsOnState>true</SupportsOnState>
+    </Device>
+    
+    <Device type="dimmer" id="BrightnessFollow">
+        <Name>Brightness Follow</Name>
+        <ConfigUI>
+            <Field id="instructionsLabel" type="label">
+                <Label>Continuously links two lights: whenever the Source's brightness changes, the Target is set to a proportion of it. For one-off scene-style presets, use Virtual Group Pro instead - this is for an ongoing live link between two lights.</Label>
+            </Field>
+            
+            <Field id="separator1" type="separator"/>
+            
+            <Field id="sourceDevice" type="menu">
+                <Label>Source Device:</Label>
+                <List class="self" method="getDeviceList"/>
+            </Field>
+            
+            <Field id="targetDevice" type="menu">
+                <Label>Target Device (follows the source):</Label>
+                <List class="self" method="getDeviceList"/>
+            </Field>
+            
+            <Field id="followRatioPercent" type="textfield" defaultValue="100">
+                <Label>Follow Ratio (%):</Label>
+            </Field>
+            
+            <Field id="ratioInfo" type="label" fontColor="darkgray" fontSize="small">
+                <Label>100 = target matches the source exactly. 50 = target always sits at half the source's brightness. Over 100 is allowed (capped at 100% brightness).</Label>
+            </Field>
+            
+            <Field id="invertFollow" type="checkbox" defaultValue="false">
+                <Label>Invert (target rises as source falls, and vice versa)</Label>
+            </Field>
+        </ConfigUI>
+        <SupportsOnState>true</SupportsOnState>
+    </Device>
+    
+    <Device type="dimmer" id="PresetCycler">
+        <Name>Preset Cycler</Name>
+        <ConfigUI>
+            <Field id="instructionsLabel" type="label">
+                <Label>Rotates a single dimmer through a list of brightness presets - on an interval while it's on, or only when you explicitly step it with the Next/Previous Preset actions. For cycling a whole group of devices through named scenes, use Virtual Group Pro's presets instead.</Label>
+            </Field>
+            
+            <Field id="separator1" type="separator"/>
+            
+            <Field id="targetDevice" type="menu">
+                <Label>Target Dimmer:</Label>
+                <List class="self" method="getDeviceList"/>
+            </Field>
+            
+            <Field id="presetsList" type="textfield" defaultValue="25,50,75,100">
+                <Label>Brightness Presets (%):</Label>
+            </Field>
+            
+            <Field id="presetsInfo" type="label" fontColor="darkgray" fontSize="small">
+                <Label>Comma-separated brightness values, in the order they'll be cycled through, e.g. 25,50,75,100</Label>
+            </Field>
+            
+            <Field id="separator2" type="separator"/>
+            
+            <Field id="cycleMode" type="menu" defaultValue="manual">
+                <Label>Advance:</Label>
+                <List>
+                    <Option value="manual">Only when stepped (Next/Previous Preset actions)</Option>
+                    <Option value="interval">Automatically, on an interval</Option>
+                </List>
+            </Field>
+            
+            <Field id="intervalMinutes" type="textfield" defaultValue="30">
+                <Label>Interval (minutes):</Label>
+            </Field>
+            
+            <Field id="loopAtEnd" type="checkbox" defaultValue="true">
+                <Label>Loop back to the first preset after the last</Label>
+            </Field>
+            
+            <Field id="separator3" type="separator"/>
+            
+            <Field id="stepActionGroup" type="menu">
+                <Label>On Step Action Group (optional):</Label>
+                <List class="self" method="getActionGroupList"/>
+            </Field>
+            
+            <Field id="nextStepTimestamp" type="textfield" hidden="true" defaultValue="">
+                <Label>Next Step Timestamp (hidden)</Label>
+            </Field>
+        </ConfigUI>
+        <States>
+            <State id="currentPresetIndex">
+                <ValueType>Integer</ValueType>
+                <TriggerLabel>Current Preset Index</TriggerLabel>
+                <ControlPageLabel>Current Preset Index</ControlPageLabel>
+            </State>
+            <State id="currentPresetValue">
+                <ValueType>Number</ValueType>
+                <TriggerLabel>Current Preset Value</TriggerLabel>
+                <ControlPageLabel>Current Preset Value</ControlPageLabel>
+            </State>
+            <State id="totalPresets">
+                <ValueType>Integer</ValueType>
+                <TriggerLabel>Total Presets</TriggerLabel>
+                <ControlPageLabel>Total Presets</ControlPageLabel>
+            </State>
+        </States>
+        <SupportsOnState>true</SupportsOnState>
+    </Device>
+    
+    <Device type="relay" id="DeviceWatchdog">
+        <Name>Device Watchdog</Name>
+        <ConfigUI>
+            <Field id="instructionsLabel" type="label">
+                <Label>Watches a list of devices for ones that have gone quiet - no successful communication within the time you set - so you catch a dropped repeater or a dead battery before you notice the hard way. Works for any device type, not just lights.</Label>
+            </Field>
+            
+            <Field id="separator1" type="separator"/>
+            
+            <Field id="monitoredDevices" type="list" rows="10">
+                <Label>Devices to Watch:</Label>
+                <List class="self" method="getAnyDeviceList"/>
+            </Field>
+            
+            <Field id="staleMinutes" type="textfield" defaultValue="60">
+                <Label>Flag as stale after (minutes with no communication):</Label>
+            </Field>
+            
+            <Field id="separator2" type="separator"/>
+            
+            <Field id="alertActionGroup" type="menu">
+                <Label>On Problem Detected, run Action Group (optional):</Label>
+                <List class="self" method="getActionGroupList"/>
+            </Field>
+            
+            <Field id="clearedActionGroup" type="menu">
+                <Label>On All Clear, run Action Group (optional):</Label>
+                <List class="self" method="getActionGroupList"/>
+            </Field>
+            
+            <Field id="onOffInfo" type="label" fontColor="darkgray" fontSize="small">
+                <Label>This device's ON state means a problem is currently detected (at least one watched device is stale) - OFF means everything's communicating fine, same sense as a fault/trouble sensor.</Label>
+            </Field>
+        </ConfigUI>
+        <States>
+            <State id="staleDeviceCount">
+                <ValueType>Integer</ValueType>
+                <TriggerLabel>Stale Device Count</TriggerLabel>
+                <ControlPageLabel>Stale Device Count</ControlPageLabel>
+            </State>
+            <State id="staleDeviceNames">
+                <ValueType>String</ValueType>
+                <TriggerLabel>Stale Device Names</TriggerLabel>
+                <ControlPageLabel>Stale Device Names</ControlPageLabel>
+            </State>
+            <State id="missingDeviceCount">
+                <ValueType>Integer</ValueType>
+                <TriggerLabel>Missing Device Count</TriggerLabel>
+                <ControlPageLabel>Missing Device Count</ControlPageLabel>
+            </State>
+        </States>
+        <SupportsOnState>true</SupportsOnState>
+    </Device>
+    
+    <Device type="relay" id="VacationSimulator">
+        <Name>Vacation/Presence Simulator</Name>
+        <ConfigUI>
+            <Field id="instructionsLabel" type="label">
+                <Label>Turns a random pick of your lights on and off at semi-random times within a daily window, to look like someone's home while you're away - as opposed to the Sunrise/Sunset Simulator's smooth, predictable ramp, this is deliberately irregular.</Label>
+            </Field>
+            
+            <Field id="separator1" type="separator"/>
+            
+            <Field id="targetDevices" type="list" rows="8">
+                <Label>Candidate Devices:</Label>
+                <List class="self" method="getDeviceList"/>
+            </Field>
+            
+            <Field id="windowStart" type="textfield" defaultValue="18:00">
+                <Label>Active Window Start (HH:MM, 24-hour):</Label>
+            </Field>
+            
+            <Field id="windowEnd" type="textfield" defaultValue="23:00">
+                <Label>Active Window End (HH:MM, 24-hour):</Label>
+            </Field>
+            
+            <Field id="windowInfo" type="label" fontColor="darkgray" fontSize="small">
+                <Label>An end time earlier than the start (e.g. 22:00-02:00) is treated as spanning midnight.</Label>
+            </Field>
+            
+            <Field id="separator2" type="separator"/>
+            
+            <Field id="minDevicesOn" type="textfield" defaultValue="1">
+                <Label>Devices On at Once - Minimum:</Label>
+            </Field>
+            
+            <Field id="maxDevicesOn" type="textfield" defaultValue="2">
+                <Label>Devices On at Once - Maximum:</Label>
+            </Field>
+            
+            <Field id="minOnMinutes" type="textfield" defaultValue="20">
+                <Label>Each On-Period Lasts - Minimum (minutes):</Label>
+            </Field>
+            
+            <Field id="maxOnMinutes" type="textfield" defaultValue="90">
+                <Label>Each On-Period Lasts - Maximum (minutes):</Label>
+            </Field>
+            
+            <Field id="minGapMinutes" type="textfield" defaultValue="15">
+                <Label>Gap Between Activations - Minimum (minutes):</Label>
+            </Field>
+            
+            <Field id="maxGapMinutes" type="textfield" defaultValue="60">
+                <Label>Gap Between Activations - Maximum (minutes):</Label>
+            </Field>
+            
+            <Field id="separator3" type="separator"/>
+            
+            <Field id="actionGroupLabel" type="label">
+                <Label>Optional: Select action groups to run on each activation/deactivation</Label>
+            </Field>
+            
+            <Field id="cycleStartActionGroup" type="menu">
+                <Label>Activation Started Action Group:</Label>
+                <List class="self" method="getActionGroupList"/>
+            </Field>
+            
+            <Field id="cycleEndActionGroup" type="menu">
+                <Label>Activation Ended Action Group:</Label>
+                <List class="self" method="getActionGroupList"/>
+            </Field>
+        </ConfigUI>
+        <States>
+            <State id="nextActivationTime">
+                <ValueType>String</ValueType>
+                <TriggerLabel>Next Activation Time</TriggerLabel>
+                <ControlPageLabel>Next Activation Time</ControlPageLabel>
+            </State>
+            <State id="lastActivityLog">
+                <ValueType>String</ValueType>
+                <TriggerLabel>Last Activity</TriggerLabel>
+                <ControlPageLabel>Last Activity</ControlPageLabel>
+            </State>
+        </States>
+        <SupportsOnState>true</SupportsOnState>
+    </Device>
 </Devices>
